@@ -58,13 +58,44 @@ def sign(claims):
     return signing + "." + P.b64(hmac.new(P.SECRET.encode(), signing.encode(), hashlib.sha256).digest())
 
 
-def graph_jwt(session, workspace):
-    """The claims AddGraphJWT builds. A session here has no list of workspaces, as a
-    password-grant session has none, so the workspace named is taken as it is."""
+def graph_jwt(session, headers):
+    """The claims AddGraphJWT builds (gateway/jobli/middleware/main.go). A session here
+    has no list of workspaces, as a password-grant session has none, so the workspace
+    a request names is taken as it is; with none named, an app's session gets `*`."""
     now = int(time.time())
-    return sign({"aud": [P.AUDIENCE], "iss": "urn://api.jobli.io", "iat": now, "exp": now + 3600, "scope": ["_all"],
-                 "azp": session["azp"], "sub": session["sub"] or "anonymous", "email": session["email"],
-                 "ws": workspace or "*"})
+    get = lambda name: headers.get(name) or ""
+    workspace = get("Jobli-Workspace") or ("*" if session["azp"] else "")
+    claims = {"aud": [P.AUDIENCE], "iss": "urn://api.jobli.io", "iat": now, "exp": now + 3600,
+              "scope": list(session.get("scope", ["_all"])), "azp": session["azp"],
+              "sub": session["sub"] or "anonymous", "ws": workspace}
+    if session["email"]:
+        claims["email"] = session["email"]
+    if get("Jobli-Include-Deleted").lower() == "true":
+        claims["del"] = True
+    if get("Jobli-Group"):
+        claims["group"] = get("Jobli-Group").split(" ")
+    if get("Jobli-Activity-ID"):
+        claims["act"] = get("Jobli-Activity-ID")
+    # with no internal secret configured, as in dev: X-Jobli-Api: mcp marks an AI caller, and a
+    # trusted caller (that, or the system client) may act for a user it names
+    is_ai = get("X-Jobli-Api").lower() == "mcp"
+    trusted = is_ai or session["azp"] == "jobli-system"
+    if is_ai:
+        claims["isAI"] = True
+    if trusted:
+        claims["azp"] = claims["azp"] or "jobli-system"
+        if get("X-User-ID"):
+            claims["sub"] = get("X-User-ID")
+        if get("X-User-Email"):
+            claims["email"] = get("X-User-Email")
+        elif "@" in get("X-User-ID"):
+            claims["email"] = get("X-User-ID")
+        grant_all = claims["azp"] == "jobli-system"
+        if claims["sub"] == "anonymous" and session["azp"]:
+            claims["sub"], grant_all = session["azp"], True
+        if grant_all and "_all" not in claims["scope"]:
+            claims["scope"].append("_all")
+    return sign(claims)
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
@@ -108,22 +139,26 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         except ValueError:
             args.update(urllib.parse.parse_qsl(body.decode("utf-8", "replace")))
         try:
-            azp = base64.b64decode(self.headers.get("Authorization", "").split()[-1]).decode().split(":")[0]
+            azp = urllib.parse.unquote(base64.b64decode(self.headers.get("Authorization", "").split()[-1]).decode().split(":")[0])
         except (ValueError, IndexError):
             azp = ""
+        azp = azp or args.get("client_id", "")
+        # the scope a token is asked for is the scope its requests carry; a request that names none gets _all
+        scope = args["scope"].split() if "scope" in args else ["_all"]
         grant = args.get("grant_type")
         if grant == "password":
-            session = {"sub": args.get("username", ""), "email": L.claims(args.get("password", "")).get("email", ""), "azp": azp}
+            session = {"sub": args.get("username", ""), "email": L.claims(args.get("password", "")).get("email", ""),
+                       "azp": azp, "scope": scope}
         elif grant == "refresh_token" and args.get("refresh_token") in REFRESH:
             session = REFRESH[args["refresh_token"]]
         elif grant == "client_credentials":
-            session = {"sub": "", "email": "", "azp": azp}
+            session = {"sub": "", "email": "", "azp": azp, "scope": scope}
         else:
             return self.answer(400, {"error": "invalid_grant"})
         key, refresh = secrets.token_hex(24), secrets.token_hex(24)
         SESSIONS[key] = REFRESH[refresh] = session
         self.answer(200, {"access_token": key, "refresh_token": refresh, "token_type": "bearer", "expires_in": 3600,
-                          "scope": "_all"})
+                          "scope": " ".join(session.get("scope", ["_all"]))})
 
     def graphql(self, body):
         key = (self.headers.get("Authorization") or "").split()[-1:] or [""]
@@ -132,7 +167,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             return self.answer(401, {"error": "Key not authorised"})
         headers = {k: v for k, v in self.headers.items() if k.lower() not in (
             "host", "content-length", "connection", "accept-encoding", "authorization", "origin", "referer", "cookie")}
-        headers[P.HEADER] = graph_jwt(session, self.headers.get("Jobli-Workspace"))
+        headers[P.HEADER] = graph_jwt(session, self.headers)
+        for internal in ("X-Jobli-Internal-Secret", "X-User-ID", "X-User-Email", "X-Rewrite-Target"):
+            headers = {k: v for k, v in headers.items() if k.lower() != internal.lower()}
         conn = http.client.HTTPConnection(*self.upstream, timeout=3600)
         try:
             conn.request("POST", "/graphql", body, headers)
@@ -171,6 +208,7 @@ def start_gateway(alpha):
     Gateway.upstream = (u.hostname, u.port)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", GATEWAY_PORT), Gateway)
     server.daemon_threads = True
+    server.handle_error = lambda request, client_address: None    # a client that hangs up is not news
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return "http://localhost:%d" % GATEWAY_PORT
 

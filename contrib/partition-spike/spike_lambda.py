@@ -42,15 +42,17 @@ module.exports = config;
 """
 
 
-def build():
-    """The whole lambda bundle, as `npm run build:dev` makes it, written outside the repository."""
-    os.makedirs(WORK, exist_ok=True)
-    out = os.path.join(WORK, "dist")
-    conf = os.path.join(WORK, "webpack.full.js")
-    open(conf, "w").write(CONFIG % {"repo": json.dumps(os.path.join(LAMBDA_SRC, "webpack.config.js")), "out": json.dumps(out)})
+def build(src=None, work=None):
+    """The whole lambda bundle, as `npm run build:dev` makes it, written outside the repository.
+    src is the lambda directory to build (this checkout's by default), work where to put it."""
+    src, work = src or LAMBDA_SRC, work or WORK
+    os.makedirs(work, exist_ok=True)
+    out = os.path.join(work, "dist")
+    conf = os.path.join(work, "webpack.full.js")
+    open(conf, "w").write(CONFIG % {"repo": json.dumps(os.path.join(src, "webpack.config.js")), "out": json.dumps(out)})
     env = dict(os.environ, NODE_OPTIONS="--openssl-legacy-provider")
     r = subprocess.run(["npx", "webpack", "--mode", "development", "--target=webworker", "--config", conf],
-                       cwd=LAMBDA_SRC, env=env, capture_output=True, text=True)
+                       cwd=src, env=env, capture_output=True, text=True)
     bundle = os.path.join(out, "main.js")
     if r.returncode or not os.path.exists(bundle):
         raise SystemExit("the bundle did not build:\n%s\n%s" % (r.stdout[-1500:], r.stderr[-1500:]))
@@ -160,7 +162,9 @@ def start(bundle, as_caller, notify=True):
     """Runs the bundle in the stock runtime, on the port the proof cluster's alpha calls."""
     stop()
     env = {"DGRAPH_URL": "http://host.docker.internal:%d" % TAP_PORT, "NODE_ENV": "development",
-           "LAMBDA_DQL_AS_CALLER": "true" if as_caller else "false", "TOKEN_ENCRYPTION_KEY": TOKEN_KEY}
+           "LAMBDA_DQL_AS_CALLER": "true" if as_caller else "false", "TOKEN_ENCRYPTION_KEY": TOKEN_KEY,
+           # with its DQL as the caller, lambda is in the target state: a workspace it makes gets its partition
+           "LAMBDA_PARTITIONS": "true" if as_caller else "false"}
     if notify:
         env.update(NOTIFY_ENABLED="true", BACKEND_API="http://host.docker.internal:%d" % SINK_PORT, BACKEND_API_KEY="spike")
         # the gateway's own API (OAuth clients of apps) is the same sink: nothing of the gateway is reached
