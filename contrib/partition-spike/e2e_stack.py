@@ -49,7 +49,9 @@ RUN = os.path.join(P.ROOT, "run")
 ARMS = {
     # arm: (where the schema and the lambda come from, alpha flags, lambda's DQL as the caller)
     "today": (DEV, P.OFF, False),
-    "target": (GRAPH, T.TARGET, True),
+    # lambda writes a few predicates the schema does not declare; in the root namespace of today
+    # a mutation defines them as it goes, and partition-new-predicates keeps that
+    "target": (GRAPH, T.TARGET + "; partition-new-predicates=true", True),
 }
 
 
@@ -93,6 +95,15 @@ class Stack:
         if r.get("errors"):
             raise SystemExit("the schema of %s was refused: %s" % (self.arm, json.dumps(r["errors"])[:600]))
         c.wait_idle(ops=("opIndexing",))
+        if self.arm == "target":
+            # The suite signs in as two OAuth clients. Today a client's first write makes a
+            # bare app record for it. In the target state an app is a record of the catalogue
+            # and cannot be made from inside a workspace: a client has to be registered, as
+            # the suite's two are on dev. They are registered here.
+            c.mutate("\n".join('_:%s <dgraph.type> "IntegrationApp" .\n_:%s <dgraph.type> "GlobalPhotoOwner" .\n'
+                               '_:%s <IntegrationApp.clientId> "%s" .\n_:%s <IntegrationApp.displayName> "%s" .' % (k, k, k, cid, k, name)
+                               for k, cid, name in (("a", "integration-test", "Integration Test"),
+                                                    ("b", "plugin-integration-test", "Plugin Integration Test"))))
         c.flags = self.flags
         P.restart(c)
         c.wait_ready(0, timeout=300)
@@ -106,13 +117,19 @@ class Stack:
             self.c.stop()
 
     def go_test(self, extra):
-        return ["go", "test", "-json", "-count=1", "-timeout=120m", ".", "-gateway=%s" % self.gateway,
-                "-schema-base-url=%s" % self.c.alpha_http(0), "-skip-gorillajobs=true", "-local"] + extra
+        args = ["go", "test", "-json", "-count=1", "-timeout=120m", ".", "-gateway=%s" % self.gateway,
+                "-schema-base-url=%s" % self.c.alpha_http(0), "-skip-gorillajobs=true", "-local"]
+        if self.arm == "target":
+            # the suite's own direct database calls are addressed to a workspace's partition
+            args += ["-partitions", "-jwt-secret=%s" % P.SECRET]
+        return args + extra
 
 
 def run(arm, extra):
     with Stack(arm) as s:
-        results, order, log = {}, [], open(os.path.join(RUN, "e2e-%s.log" % arm), "w")
+        # a run of part of the suite (-run) is kept apart from the whole one
+        tag = arm + ("-part" if any(a.startswith("-run") for a in extra) else "")
+        results, order, elapsed, log = {}, [], {}, open(os.path.join(RUN, "e2e-%s.log" % tag), "w")
         started = time.time()
         proc = subprocess.Popen(s.go_test(extra), cwd=os.path.join(GRAPH, "test"), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, env=dict(os.environ, GOFLAGS=""))
@@ -132,6 +149,7 @@ def run(arm, extra):
                 if name not in results:
                     order.append(name)
                 results[name] = e["Action"]
+                elapsed[name] = e.get("Elapsed", 0)
                 if e["Action"] != "pass" and name.count("/") <= 1:
                     print("  %-5s %s" % (e["Action"], name[:150]), flush=True)
         proc.wait()
@@ -145,9 +163,13 @@ def run(arm, extra):
                 why[name] = " | ".join(found[:3])[:400]
         errors = [l for l in L.logs().splitlines() if '"severity":"ERROR"' in l or "[ERROR]" in l]
         json.dump({"arm": arm, "args": extra, "took": time.time() - started, "order": order, "results": results, "why": why,
+                   "elapsed": elapsed,
                    "lambda_errors": len(errors), "lambda_requests": len(s.tap.calls),
                    "lambda_requests_without_token": sum(1 for x in s.tap.calls if not x["token"])},
-                  open(os.path.join(RUN, "e2e-%s.json" % arm), "w"), indent=1)
+                  open(os.path.join(RUN, "e2e-%s.json" % tag), "w"), indent=1)
+        for x in sorted(s.tap.calls, key=lambda x: -x["ms"])[:int(os.environ.get("E2E_SLOWEST", "0"))]:
+            print("  lambda request, %.0f ms, %s %s: %s" % (x["ms"], x["path"], "as the caller" if x["token"] else "no token",
+                                                         " ".join(x["body"].split())[:300]))
         n = collections.Counter(results.values())
         print("\n%s: %d scenarios in %.0f s: %d pass, %d fail, %d skipped; go test exit %s; lambda made %d requests of the alpha "
               "and logged %d errors" % (arm, len(results), time.time() - started, n["pass"], n["fail"], n["skip"],
@@ -173,6 +195,17 @@ def compare():
     print("\npass today and not in the target: %d" % len(worse))
     for n in worse:
         print("  %-8s %s\n           %s" % (b["results"].get(n, "not run"), n[:140], b["why"].get(n, "")[:240]))
+    both = [n for n in leaves if a["results"].get(n) == "pass" and b["results"].get(n) == "pass"]
+    ta, tb = a.get("elapsed", {}), b.get("elapsed", {})
+    if ta and tb:
+        slow = sorted((n for n in both if tb.get(n, 0) > ta.get(n, 0) + 0.5), key=lambda n: ta.get(n, 0) - tb.get(n, 0))
+        fast = sorted((n for n in both if ta.get(n, 0) > tb.get(n, 0) + 0.5), key=lambda n: tb.get(n, 0) - ta.get(n, 0))
+        print("\nthe %d scenarios that pass in both took %.0f s today and %.0f s in the target" % (
+            len(both), sum(ta.get(n, 0) for n in both), sum(tb.get(n, 0) for n in both)))
+        for label, rows in (("slower in the target by more than half a second", slow), ("faster", fast)):
+            print("  %s: %d" % (label, len(rows)))
+            for n in rows[:8]:
+                print("    today %6.1f s  target %6.1f s  %s" % (ta.get(n, 0), tb.get(n, 0), n[-100:]))
     better = [n for n in leaves if a["results"].get(n) == "fail" and b["results"].get(n) == "pass"]
     print("\nfail today and pass in the target: %d" % len(better))
     for n in better[:40]:

@@ -3,6 +3,8 @@
 // nothing and writes nothing.
 //
 //	go run ./contrib/partition-spike/schemacheck ../graph/.graphql
+//
+// With -dql after the file it prints the Dgraph schema the alpha derives from it.
 package main
 
 import (
@@ -19,8 +21,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: schemacheck <schema file>")
+	if len(os.Args) != 2 && !(len(os.Args) == 3 && os.Args[2] == "-dql") {
+		fmt.Fprintln(os.Stderr, "usage: schemacheck <schema file> [-dql]")
 		os.Exit(2)
 	}
 	text, err := os.ReadFile(os.Args[1])
@@ -35,6 +37,11 @@ func main() {
 		_, err = schema.FromString(h.GQLSchema(), 0)
 	}
 	if err == nil {
+		if len(os.Args) == 3 && os.Args[2] == "-dql" {
+			// the Dgraph schema the alpha would derive: its predicates and types
+			fmt.Print(h.DGSchema())
+			return
+		}
 		fmt.Println("the schema loads")
 		return
 	}

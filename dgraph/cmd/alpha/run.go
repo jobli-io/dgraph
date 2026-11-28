@@ -320,6 +320,9 @@ they form a Raft group and provide synchronous replication.
 			"from a caller the partition's rules show no record that can hold a grant. Covers every "+
 			"kind of request, DQL included.").
 		Flag("partition-door-ttl", "SPIKE: how long the partition's answer about a token is believed.").
+		Flag("partition-new-predicates", "SPIKE: with partition-namespaces, a mutation in a partition "+
+			"that names a predicate the template does not have defines it in the template, as a mutation "+
+			"defines a new predicate in a namespace of its own. Without it such a mutation is refused.").
 		Flag("partition-mutation-grants", "SPIKE: with partition-fast-path, simplify the rules a "+
 			"mutation asks as a query's are. Without it mutations run the rules as written.").
 		String())
@@ -873,6 +876,10 @@ func run() {
 	}
 	if featureFlagsConf.GetBool("partition-namespaces") {
 		x.SetPartitionNamespaces(true)
+		if featureFlagsConf.GetBool("partition-new-predicates") {
+			x.SetPartitionNewPredicates(true)
+			glog.Infof("SPIKE: a predicate first named by a mutation in a partition is defined in the template")
+		}
 		switch resolver := featureFlagsConf.GetString("partition-resolver"); resolver {
 		case "jwt":
 			claim := featureFlagsConf.GetString("partition-claim")

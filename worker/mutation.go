@@ -685,11 +685,13 @@ func populateMutationMap(src *pb.Mutations) (map[uint32]*pb.Mutations, error) {
 			if err != nil {
 				return nil, err
 			}
-			if gid == 0 {
+			if gid == 0 && !x.PartitionNewPredicates() {
 				return nil, errors.Errorf("predicate %q is not in the schema of the template "+
 					"namespace; a partition namespace cannot define predicates",
 					x.ParseAttr(edge.Attr))
 			}
+			// Otherwise BelongsTo below has Zero allocate the tablet under the
+			// template's name for the predicate, where it will be defined.
 		}
 		gid, err := groups().BelongsTo(edge.Attr)
 		if err != nil {

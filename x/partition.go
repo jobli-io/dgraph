@@ -50,6 +50,24 @@ func PartitionNamespacesEnabled() bool {
 	return partitionNamespaces.Load()
 }
 
+var partitionNewPredicates atomic.Bool
+
+// SetPartitionNewPredicates says what happens when a mutation in a partition names a
+// predicate the template does not have. A partition owns no schema, so it cannot
+// define one of its own. With this off the mutation is refused. With it on the
+// predicate is defined in the template, with the type the mutation implies, as a
+// mutation defines a new predicate in a namespace of its own: every partition then
+// has it, and Zero holds one more tablet however many partitions there are.
+func SetPartitionNewPredicates(on bool) {
+	partitionNewPredicates.Store(on)
+}
+
+// PartitionNewPredicates reports whether a mutation in a partition may introduce a
+// predicate, which is then defined in the template.
+func PartitionNewPredicates() bool {
+	return partitionNewPredicates.Load()
+}
+
 // IsPartitionNamespace reports whether ns inherits its schema and tablets from
 // the root namespace.
 func IsPartitionNamespace(ns uint64) bool {

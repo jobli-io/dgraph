@@ -47,7 +47,7 @@ const (
 		`partition-fast-path=false; partition-grants-ttl=5s; partition-group-grants=false; ` +
 		`partition-tenant-rules=false; inline-record-rules=false; partition-grants-together=false; ` +
 		`partition-mutation-grants=false; subscription-scope-routing=false; ` +
-		`subscription-change-narrowing=false; partition-door=false; partition-door-ttl=5s`
+		`subscription-change-narrowing=false; partition-door=false; partition-door-ttl=5s; partition-new-predicates=false`
 )
 
 // ServerState holds the state of the Dgraph server.

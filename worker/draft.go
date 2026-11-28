@@ -512,15 +512,19 @@ func (n *node) applyMutations(ctx context.Context, proposal *pb.Proposal) (rerr 
 	// schema deduction is done by RDF/JSON chunker.
 	for attr, storageType := range schemaMap {
 		if _, err := schema.State().TypeOf(attr); err != nil {
-			if x.IsPartitionAttr(attr) {
-				// A partition cannot own schema: it would be invisible to lookups,
-				// which resolve to the template, and re-created on every mutation.
-				return errors.Errorf("predicate %q is not in the schema of the template "+
-					"namespace; a partition namespace cannot define predicates", x.ParseAttr(attr))
-			}
 			hint := pb.Metadata_DEFAULT
 			if mutHint, ok := proposal.GetMutations().GetMetadata().GetPredHints()[attr]; ok {
 				hint = mutHint
+			}
+			if x.IsPartitionAttr(attr) {
+				// A partition cannot own schema: it would be invisible to lookups,
+				// which resolve to the template, and re-created on every mutation.
+				if !x.PartitionNewPredicates() {
+					return errors.Errorf("predicate %q is not in the schema of the template "+
+						"namespace; a partition namespace cannot define predicates", x.ParseAttr(attr))
+				}
+				// So the predicate is defined where lookups resolve: in the template.
+				attr = x.TemplateAttr(attr)
 			}
 			if err = createSchema(attr, storageType, hint, proposal.StartTs); err != nil {
 				return err
