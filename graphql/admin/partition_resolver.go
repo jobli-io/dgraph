@@ -69,6 +69,8 @@ type tokenEntry struct {
 	until time.Time
 	// refused: the caller holds nothing in the partition its token names.
 	refused bool
+	// discovery: the token names no tenant.
+	discovery bool
 }
 
 // door is the membership check made before a request enters a partition.
@@ -345,7 +347,7 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		if cached.refused {
 			return ctx, refusal("named by the token")
 		}
-		return x.AttachNamespace(ctx, cached.ns), nil
+		return x.AttachDiscovery(x.AttachNamespace(ctx, cached.ns), cached.discovery), nil
 	}
 
 	meta := rootAuthMeta()
@@ -364,7 +366,11 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 
 	ws, _ := claims.AuthVariables[t.claimName()].(string)
 	ns := x.RootNamespace
-	if ws != "" && ws != "*" {
+	// A claim that is absent or empty names no tenant, and so does one of the values
+	// the schema declares for that (@tenant(discovery: [...])): the request is in
+	// discovery, in the root namespace.
+	discovery := ws == "" || t.namesNoTenant(ws)
+	if !discovery {
 		found, ok, err := t.lookup(ws, now)
 		if err != nil {
 			return ctx, errors.Wrap(err, "namespace registry lookup failed")
@@ -407,14 +413,39 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		t.tokens = make(map[string]tokenEntry)
 	}
 	if until.After(now) {
-		t.tokens[token] = tokenEntry{ns: ns, until: until, refused: refused}
+		t.tokens[token] = tokenEntry{ns: ns, until: until, refused: refused, discovery: discovery}
 	}
 	t.mu.Unlock()
 
 	if refused {
 		return ctx, refusal(ws)
 	}
-	return x.AttachNamespace(ctx, ns), nil
+	return x.AttachDiscovery(x.AttachNamespace(ctx, ns), discovery), nil
+}
+
+// namesNoTenant reports whether ws is one of the values the loaded schema declares
+// to name no tenant. With no schema loaded none is, and such a value is looked up as
+// a name like any other.
+func (t *jwtTenantResolver) namesNoTenant(ws string) bool {
+	if adminServerVar == nil {
+		return false
+	}
+	gh, ok := adminServerVar.gqlServer.(*graphqlHandler)
+	if !ok {
+		return false
+	}
+	gh.resolverMux.RLock()
+	r := gh.resolver[x.RootNamespace]
+	gh.resolverMux.RUnlock()
+	if r == nil || r.Schema() == nil {
+		return false
+	}
+	for _, v := range r.Schema().TenantDiscovery() {
+		if v == ws {
+			return true
+		}
+	}
+	return false
 }
 
 // claimName returns the claim that names a request's tenant. The schema says which

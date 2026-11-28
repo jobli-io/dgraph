@@ -24,7 +24,7 @@ from spikelib import Cluster
 
 SCOPED = os.environ.get("SCOPE", "1") == "1"
 SCHEMA = '''
-type Workspace @tenant(claim: "ws", name: "name") {
+type Workspace @tenant(claim: "ws", name: "name", discovery: ["*"]) {
   id: ID!
   name: String! @id
   title: String

@@ -150,10 +150,19 @@ type Schema interface {
 	// declares them. Both are "" if the schema does not say.
 	TenantClaim() string
 	TenantNameField() string
+	// TenantDiscovery returns the values of the tenant claim that name no tenant, as
+	// @tenant(discovery: [...]) declares them: a request whose claim holds one, or is
+	// absent or empty, is in discovery. DiscoveryFields returns the fields a caller in
+	// discovery is found by, each with the claim it is matched to (@discovery).
+	TenantDiscovery() []string
+	DiscoveryFields() []DiscoveryField
 	// HasTenantRules reports whether any rule of the schema is a tenantRule: one
 	// asked of the caller's tenant. TenantRulesOf returns the names of those in the
 	// rules of the named type and, for an interface or union, of the types under it.
 	// TenantRule returns the tenant type and the rule to ask of it for one name.
+	// RulePredicates returns the predicates the schema's rules read; all is true if a
+	// rule cannot be read for what it touches, and any write may then matter to one.
+	RulePredicates() (preds map[string]bool, all bool)
 	HasTenantRules() bool
 	TenantRulesOf(typeName string) []string
 	TenantRule(name string) (Type, *RuleNode)
@@ -429,6 +438,10 @@ type schema struct {
 	tenantRules       map[string]*RuleNode
 	tenantRulesByType map[string][]string
 	tenantRulesOnce   sync.Once
+	// rulePreds holds the predicates the rules read, worked out once (rule_predicates.go).
+	rulePreds     map[string]bool
+	rulePredsAll  bool
+	rulePredsOnce sync.Once
 	// dgraphPredicate gives us the dgraph predicate corresponding to a typeName + fieldName.
 	// It is pre-computed so that runtime queries and mutations can look it
 	// up quickly.
@@ -3390,6 +3403,59 @@ func (s *schema) PlaneOf(typeName string) string {
 func (s *schema) TenantClaim() string { return s.tenantArg("claim") }
 
 func (s *schema) TenantNameField() string { return s.tenantArg("name") }
+
+func (s *schema) TenantDiscovery() []string {
+	if s == nil || s.schema == nil {
+		return nil
+	}
+	def := s.schema.Types[tenantOf(s.schema)]
+	if def == nil {
+		return nil
+	}
+	return tenantDiscovery(def.Directives.ForName(tenantDirective))
+}
+
+// DiscoveryField is a field marked @discovery: a caller whose token carries Claim is
+// found in the tenants that hold a record with that value under Predicate.
+type DiscoveryField struct {
+	Type, Field, Predicate, Claim string
+}
+
+func (s *schema) DiscoveryFields() []DiscoveryField {
+	if s == nil || s.schema == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []DiscoveryField
+	for _, def := range s.schema.Types {
+		if def.BuiltIn || (def.Kind != ast.Object && def.Kind != ast.Interface) {
+			continue
+		}
+		for _, f := range def.Fields {
+			dir := f.Directives.ForName(discoveryDirective)
+			if dir == nil {
+				continue
+			}
+			claim := ""
+			if a := dir.Arguments.ForName("claim"); a != nil && a.Value != nil {
+				claim = a.Value.Raw
+			}
+			pred := s.dgraphPredicate[def.Name][f.Name]
+			if claim == "" || pred == "" || seen[pred+"\x00"+claim] {
+				continue // a field an implementing type inherits is the interface's predicate
+			}
+			seen[pred+"\x00"+claim] = true
+			out = append(out, DiscoveryField{Type: def.Name, Field: f.Name, Predicate: pred, Claim: claim})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Predicate != out[j].Predicate {
+			return out[i].Predicate < out[j].Predicate
+		}
+		return out[i].Claim < out[j].Claim
+	})
+	return out
+}
 
 func (s *schema) GrantHolders() []string {
 	if s == nil || s.schema == nil {

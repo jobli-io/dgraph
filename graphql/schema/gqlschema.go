@@ -46,6 +46,7 @@ const (
 	postValidateDirective        = "postValidate"
 	referenceScopeDirective      = "referenceScope"
 	tenantDirective              = "tenant"
+	discoveryDirective           = "discovery"
 	grantsDirective              = "grants"
 	accessDirective              = "access"
 	scopeDirective               = "scope"
@@ -353,10 +354,11 @@ directive @bypassAuth(except: [String!], if: String) on FIELD_DEFINITION
 directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate]) on FIELD_DEFINITION | OBJECT | INTERFACE
 directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate]) on OBJECT | INTERFACE
 directive @referenceScope(claim: String!, path: String!) on OBJECT | INTERFACE
-directive @tenant(claim: String, name: String) on OBJECT
+directive @tenant(claim: String, name: String, discovery: [String!]) on OBJECT
 directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
+directive @discovery(claim: String!) on FIELD_DEFINITION
 directive @oldValue(fields: [String!], first: Int, sort: String) on FIELD_DEFINITION
 directive @withSubscription on OBJECT | INTERFACE | FIELD_DEFINITION
 directive @secret(field: String!, pred: String) on OBJECT | INTERFACE
@@ -407,10 +409,11 @@ directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filte
 directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate]) on FIELD_DEFINITION
 directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate]) on OBJECT | INTERFACE
 directive @referenceScope(claim: String!, path: String!) on OBJECT | INTERFACE
-directive @tenant(claim: String, name: String) on OBJECT
+directive @tenant(claim: String, name: String, discovery: [String!]) on OBJECT
 directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
+directive @discovery(claim: String!) on FIELD_DEFINITION
 directive @oldValue(fields: [String!], first: Int, sort: String) on FIELD_DEFINITION
 directive @withSubscription on OBJECT | INTERFACE | FIELD_DEFINITION
 directive @secret(field: String!, pred: String) on OBJECT | INTERFACE
@@ -713,6 +716,7 @@ var directiveValidators = map[string]directiveValidator{
 	validateDirective:          validateDirectiveValidation,
 	referenceScopeDirective:    ValidatorNoOp, // type-level; the path is checked in referenceScopeDirectiveValidation (typeValidations)
 	tenantDirective:            ValidatorNoOp, // type-level; checked across the schema in tenantDirectiveValidation
+	discoveryDirective:         discoveryDirectiveValidation,
 	grantsDirective:            ValidatorNoOp, // type-level; checked across the schema in tenantDirectiveValidation
 	accessDirective:            ValidatorNoOp, // type-level; the rule it marks is checked in accessDirectiveValidation (typeValidations)
 	scopeDirective:             ValidatorNoOp, // type-level; checked across the schema in scopeDirectiveValidation

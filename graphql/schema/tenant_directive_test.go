@@ -309,3 +309,93 @@ func TestATenantRuleIsAskedOfTheTenant(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestDiscoverySaysHowACallerWithNoTenantIsFound(t *testing.T) {
+	load := func(sch string) (Schema, error) {
+		h, err := NewHandler(sch, false)
+		if err != nil {
+			return nil, err
+		}
+		return FromString(h.GQLSchema(), 0)
+	}
+	const tenant = `type Workspace @tenant(claim: "ws", name: "name", discovery: ["*", "any"]) { name: String! @id }
+	`
+
+	t.Run("the fields, each with its claim, and the values that name no tenant", func(t *testing.T) {
+		sch, err := load(tenant + `
+			interface Member { id: ID! email: String @search(by: [hash]) @discovery(claim: "email") }
+			type User implements Member { userId: String @search(by: [exact]) @discovery(claim: "sub") }
+			type Guest implements Member { note: String }
+			type Plugin { clientId: String! @id @discovery(claim: "azp") }`)
+		require.NoError(t, err)
+		require.Equal(t, []string{"*", "any"}, sch.TenantDiscovery())
+		require.Equal(t, []DiscoveryField{
+			// the interface's field once, under the interface's predicate, however many types implement it
+			{Type: "Member", Field: "email", Predicate: "Member.email", Claim: "email"},
+			{Type: "Plugin", Field: "clientId", Predicate: "Plugin.clientId", Claim: "azp"},
+			{Type: "User", Field: "userId", Predicate: "User.userId", Claim: "sub"},
+		}, sch.DiscoveryFields())
+	})
+
+	t.Run("a schema that declares none has none", func(t *testing.T) {
+		sch, err := load(`type Workspace @tenant(claim: "ws", name: "name") { name: String! @id }
+			type User { userId: String @search(by: [hash]) }`)
+		require.NoError(t, err)
+		require.Empty(t, sch.TenantDiscovery())
+		require.Empty(t, sch.DiscoveryFields())
+	})
+
+	for name, c := range map[string]struct{ schema, want string }{
+		"it needs a tenant type": {
+			`type User { userId: String @search(by: [hash]) @discovery(claim: "sub") }`,
+			"needs a type with @tenant"},
+		"the field is found by an exact match": {
+			tenant + `type User { userId: String @search(by: [term]) @discovery(claim: "sub") }`,
+			"found by an exact match"},
+		"the field is a single String": {
+			tenant + `type User { ids: [String] @search(by: [hash]) @discovery(claim: "sub") }`,
+			"is for a single String"},
+		"the field is of a tenant's record": {
+			tenant + `type App @scope(plane: control) { clientId: String! @id @discovery(claim: "azp") }`,
+			"is in the control plane"},
+		"the claim is given": {
+			tenant + `type User { userId: String @search(by: [hash]) @discovery(claim: "") }`,
+			"needs the claim"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(c.schema)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), c.want)
+		})
+	}
+}
+
+func TestThePredicatesTheRulesRead(t *testing.T) {
+	h, err := NewHandler(`
+		type Member { id: ID! userId: String @search(by: [hash]) status: String @search(by: [hash]) nick: String }
+		type Workspace @tenant(claim: "ws", name: "name") { name: String! @id members: [Member] plan: String }
+		type Note @auth(
+			query: { rule: "query($ws: String, $sub: String!) { queryNote(filter: {archived: false}) { inWorkspace(filter: {name: {eq: $ws}}) { members(filter: {userId: {eq: $sub}, and: {not: {has: status}}}) { id } } } }" },
+			delete: { tenantRule: "query($sub: String!) { queryWorkspace(filter: {has: plan}) { members(filter: {userId: {eq: $sub}}) { id } } }" }
+		) {
+			id: ID!
+			text: String
+			archived: Boolean @search
+			inWorkspace: Workspace!
+		}
+		# Dgraph.Authorization {"VerificationKey":"secret","Header":"X-Auth","Namespace":"https://x/claims","Algo":"HS256"}
+	`, false)
+	require.NoError(t, err)
+	sch, err := FromString(h.GQLSchema(), 0)
+	require.NoError(t, err)
+
+	read, all := sch.RulePredicates()
+	require.False(t, all)
+	for _, p := range []string{"Note.archived", "Note.inWorkspace", "Workspace.name", "Workspace.members",
+		"Member.userId", "Member.status", "Workspace.plan"} {
+		require.True(t, read[p], "%s is read by a rule", p)
+	}
+	for _, p := range []string{"Note.text", "Member.nick"} {
+		require.False(t, read[p], "%s is read by no rule", p)
+	}
+}

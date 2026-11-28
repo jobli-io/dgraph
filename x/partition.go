@@ -50,6 +50,22 @@ func PartitionNamespacesEnabled() bool {
 	return partitionNamespaces.Load()
 }
 
+type discoveryKey struct{}
+
+// AttachDiscovery marks a request as in discovery: it carries a verified token, and
+// the token names no tenant. The request is in the root namespace; a query of a
+// tenant's records has no one namespace to read, and is run in the tenants the
+// caller is found in (graphql/resolve/partition_discovery.go).
+func AttachDiscovery(ctx context.Context, on bool) context.Context {
+	return context.WithValue(ctx, discoveryKey{}, on)
+}
+
+// InDiscovery reports whether the request is in discovery.
+func InDiscovery(ctx context.Context) bool {
+	on, _ := ctx.Value(discoveryKey{}).(bool)
+	return on
+}
+
 var partitionNewPredicates atomic.Bool
 
 // SetPartitionNewPredicates says what happens when a mutation in a partition names a

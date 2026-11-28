@@ -274,7 +274,7 @@ func (g *callerGrants) notRemembered(need []question) []question {
 			continue
 		}
 		a, ok := grantsConf.byRule[ruleKey{ns: g.ns, caller: g.caller, rule: q.rule}]
-		if ok && now.Before(a.until) {
+		if ok && now.Before(a.until) && a.epoch == g.epoch {
 			grantsConf.remembered.Add(1)
 			g.answers[q.rule] = a
 			continue
@@ -291,7 +291,7 @@ func (g *callerGrants) remember(rule *schema.RuleNode, a answer, asked time.Time
 	if grantsConf.ttl <= 0 {
 		return
 	}
-	a.until = asked.Add(grantsConf.ttl)
+	a.until, a.epoch = asked.Add(grantsConf.ttl), g.epoch
 	grantsConf.mu.Lock()
 	if len(grantsConf.byRule) >= maxCachedGrants {
 		grantsConf.byRule = make(map[ruleKey]answer)

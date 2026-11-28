@@ -30,12 +30,17 @@ Two arms, the same test code in both:
 What a run found is kept in .spike-cache/run/e2e-<arm>.json, with the suite's whole
 output beside it in e2e-<arm>.log.
 """
+import base64
 import collections
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import proof_real as P
 import probe_target_lambda as T
@@ -51,7 +56,8 @@ ARMS = {
     "today": (DEV, P.OFF, False),
     # lambda writes a few predicates the schema does not declare; in the root namespace of today
     # a mutation defines them as it goes, and partition-new-predicates keeps that
-    "target": (GRAPH, T.TARGET + "; partition-new-predicates=true", True),
+    # ... and discovery: a query with no workspace named is run in the workspaces its caller is in
+    "target": (GRAPH, T.TARGET + "; partition-new-predicates=true; partition-discovery=true; partition-discovery-ttl=5s", True),
 }
 
 
@@ -125,6 +131,68 @@ class Stack:
         return args + extra
 
 
+def gateway_token(gateway, email, scope="_all"):
+    """An access key of the stand-in gateway for a person, made as the suite's -local makes it."""
+    uid = "local" + hashlib.sha1(email.lower().encode()).hexdigest()[:23]
+    enc = lambda v: base64.urlsafe_b64encode(json.dumps(v).encode()).rstrip(b"=").decode()
+    id_token = enc({"alg": "none", "typ": "JWT"}) + "." + enc({"sub": uid, "user_id": uid, "email": email}) + "."
+    body = urllib.parse.urlencode({"grant_type": "password", "username": uid, "password": id_token, "scope": scope}).encode()
+    req = urllib.request.Request(gateway + "/oauth/token", data=body, method="POST", headers={
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "Basic " + base64.b64encode(b"integration-test:x").decode()})
+    return json.load(urllib.request.urlopen(req, timeout=60))["access_token"]
+
+
+def frontend(gateway):
+    """What the web app does with no workspace named, with its own documents: the workspaces
+    of a person with owner and role, an invitation seen and answered by the person invited.
+    Run after the suite, on what the suite left. Returns what each step gave, without IDs."""
+    def ask(key, workspace, document, variables):
+        req = urllib.request.Request(gateway + "/graphql", method="POST", data=json.dumps(
+            {"query": document, "variables": variables}).encode(), headers={
+                "Content-Type": "application/json", "Authorization": "Bearer " + key, "Jobli-Workspace": workspace})
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=120))
+        except urllib.error.HTTPError as e:
+            return None, "http %s %s" % (e.code, e.read()[:120])
+        return (r.get("data") or {}), "; ".join(e.get("message", "")[:140] for e in r.get("errors") or [])
+
+    def workspaces(key, email):
+        d, err = ask(key, "*", P.app_query("api/workspace.ts", "QUERY_WORKSPACE_BY_EMAIL"), {"email": email})
+        rows = sorted(((w.get("name"), "owned" if (w.get("ownedBy") or {}).get("email") == email else "shared",
+                        [(u.get("status"), sorted(r.get("name") for b in u.get("hasIAMBinding") or [] for r in (
+                            b.get("forRole") if isinstance(b.get("forRole"), list) else [b.get("forRole")]) if r))
+                         for u in w.get("hasUser") or []]) for w in (d or {}).get("data") or []), key=lambda r: str(r[0]))
+        return err or json.dumps(rows)
+
+    out = collections.OrderedDict()
+    owner, invited = "test@gorillajobs.app", "discovery-probe@gorillajobs.app"
+    ok, ik = gateway_token(gateway, owner), gateway_token(gateway, invited)
+    out["the owner's workspaces, with who owns each and the owner's roles"] = workspaces(ok, owner)
+    out["the invited person's workspaces, before"] = workspaces(ik, invited)
+    expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 15 * 86400))
+    d, err = ask(ok, "test", P.app_query("api/userInvitation.ts", "ADD_USER_INVITATION"), {"input": [{
+        "forUser": {"xId": "discovery-probe", "email": invited, "firstName": "Discovery", "lastName": "Probe"},
+        "message": "", "expiry": expiry}]})
+    out["the owner invites a person to test"] = err or json.dumps(d)
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "QUERY_USER_INVITATION"), {"email": [invited], "expiry": now})
+    found = (d or {}).get("data") or []
+    out["the invited person's invitations, with the workspace"] = err or json.dumps(sorted(
+        (i.get("status"), ((i.get("forUser") or {}).get("inWorkspace") or {}).get("name")) for i in found))
+    inv = found[0]["id"] if found else None
+    if inv:
+        d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "GET_USER_INVITATION"), {"id": inv})
+        g = (d or {}).get("getUserInvitation") or {}
+        out["the invitation by its ID, as the verification page asks"] = err or json.dumps(
+            [g.get("status"), ((g.get("forUser") or {}).get("inWorkspace") or {}).get("name")])
+        d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "ANSWER_USER_INVITATION"), {"invitationId": inv, "accept": True})
+        out["the invited person accepts"] = err or json.dumps((d or {}).get("answerUserInvitation"))
+        time.sleep(1)
+        out["the invited person's workspaces, after"] = workspaces(gateway_token(gateway, invited), invited)
+    return out
+
+
 def run(arm, extra):
     with Stack(arm) as s:
         # a run of part of the suite (-run) is kept apart from the whole one
@@ -154,6 +222,14 @@ def run(arm, extra):
                     print("  %-5s %s" % (e["Action"], name[:150]), flush=True)
         proc.wait()
         log.close()
+        front = {}
+        if tag == arm:
+            try:
+                front = frontend(s.gateway)
+            except Exception as e:                       # the suite's result stands without it
+                front = {"the front end's requests could not be made": repr(e)[:300]}
+            for k, v in front.items():
+                print("  front end, no workspace named: %s: %s" % (k, v[:300]), flush=True)
         why = {}
         for name, action in results.items():
             if action == "fail":
@@ -163,7 +239,7 @@ def run(arm, extra):
                 why[name] = " | ".join(found[:3])[:400]
         errors = [l for l in L.logs().splitlines() if '"severity":"ERROR"' in l or "[ERROR]" in l]
         json.dump({"arm": arm, "args": extra, "took": time.time() - started, "order": order, "results": results, "why": why,
-                   "elapsed": elapsed,
+                   "elapsed": elapsed, "frontend": front,
                    "lambda_errors": len(errors), "lambda_requests": len(s.tap.calls),
                    "lambda_requests_without_token": sum(1 for x in s.tap.calls if not x["token"])},
                   open(os.path.join(RUN, "e2e-%s.json" % tag), "w"), indent=1)
@@ -206,6 +282,15 @@ def compare():
             print("  %s: %d" % (label, len(rows)))
             for n in rows[:8]:
                 print("    today %6.1f s  target %6.1f s  %s" % (ta.get(n, 0), tb.get(n, 0), n[-100:]))
+    fa, fb = a.get("frontend") or {}, b.get("frontend") or {}
+    if fa or fb:
+        print("\nthe web app's own requests with no workspace named, after the suite:")
+        for k in list(fa) + [k for k in fb if k not in fa]:
+            same = fa.get(k) == fb.get(k)
+            print("  %s: %s" % (k, "the same in both" if same else "DIFFERENT"))
+            print("      today:  %s" % str(fa.get(k))[:260])
+            if not same:
+                print("      target: %s" % str(fb.get(k))[:260])
     better = [n for n in leaves if a["results"].get(n) == "fail" and b["results"].get(n) == "pass"]
     print("\nfail today and pass in the target: %d" % len(better))
     for n in better[:40]:

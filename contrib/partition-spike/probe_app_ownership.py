@@ -64,7 +64,7 @@ type App @auth(
 
 OWNED = "query($ws: String!) { queryApp(filter: {ownedBy: {eq: $ws}}) { clientId } }"
 PARTITIONS = MEMBER + '''
-type Workspace @tenant(claim: "ws", name: "name") {
+type Workspace @tenant(claim: "ws", name: "name", discovery: ["*"]) {
   id: ID!
   name: String! @id
   members: [Member]

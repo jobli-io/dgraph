@@ -333,7 +333,8 @@ def restart(c, debug=False):
 # (graph/.graphql) says where they go. The schema restored from the dev backup is older
 # and has neither, so every schema a probe loads is given them, and they are taken out
 # again of what a probe reads back. With the partition flags off nothing reads them.
-MARKERS = ('@tenant(claim: "ws", name: "name")', "@grants", "@access(scope: SHARED)", "@access(scope: TENANT)")
+MARKERS = ('@tenant(claim: "ws", name: "name", discovery: ["*"])', "@grants", "@access(scope: SHARED)",
+           "@access(scope: TENANT)")
 
 
 def marker_homes():
@@ -352,7 +353,7 @@ def marker_homes():
 
 
 # marker lines an earlier build wrote, taken out of a schema that still carries them
-RETIRED = ("@tenant",)
+RETIRED = ("@tenant", '@tenant(claim: "ws", name: "name")')
 
 
 def marked(schema):

@@ -98,6 +98,9 @@ type answer struct {
 	uids    []uint64
 	tooMany bool
 	until   time.Time
+	// epoch is the count of the partition's writes to what the rules read, as it was
+	// when the question was put: an answer from an earlier count is not believed.
+	epoch uint64
 	// pending: not asked yet. The question was noted for the next read of
 	// several together (partition_grants_lookup.go); unknown is set with it.
 	pending bool
@@ -126,6 +129,9 @@ var grantsConf struct {
 	mu     sync.RWMutex
 	byText map[string]answer
 	byRule map[ruleKey]answer
+	// epochs counts, for each partition, the mutations that wrote something the rules
+	// read (forgetGrantsAfter). What was remembered before the last of them is dropped.
+	epochs sync.Map
 	// asking holds one lock per caller, so that requests that find the same
 	// answers expired wait for one read instead of each making it.
 	asking map[string]*sync.Mutex
@@ -214,7 +220,9 @@ type simplifyKey struct {
 
 // callerGrants is what one request knows about its caller.
 type callerGrants struct {
-	ns     uint64
+	ns uint64
+	// epoch is grantsEpoch(ns) when the request began.
+	epoch  uint64
 	claims map[string]interface{}
 	// caller is every claim of the token, so two tokens share an answer only if
 	// no rule could tell them apart.
@@ -240,6 +248,47 @@ type callerGrants struct {
 	noLists bool
 }
 
+// grantsEpoch returns the count of the writes in ns that could have changed what its
+// rules say about a caller.
+func grantsEpoch(ns uint64) uint64 {
+	if v, ok := grantsConf.epochs.Load(ns); ok {
+		return v.(*atomic.Uint64).Load()
+	}
+	return 0
+}
+
+// forgetGrantsAfter drops what is remembered about every caller of the partition a
+// mutation ran in, when the mutation wrote something the schema's rules read: a role
+// given or taken away counts from the next request, not after the ttl. A mutation that
+// could not say what it wrote, and a delete, count as having written such a thing.
+//
+// A write that does not come through a GraphQL mutation (hand-written DQL) is not
+// seen here: what it changes counts after the ttl.
+func forgetGrantsAfter(ctx context.Context, sch schema.Schema, change *Change) {
+	if grantsConf.ttl <= 0 || sch == nil {
+		return
+	}
+	ns, err := x.ExtractNamespace(ctx)
+	if err != nil {
+		return
+	}
+	read, all := sch.RulePredicates()
+	wrote := all || change == nil || !change.Complete
+	if !wrote {
+		for _, p := range change.Written {
+			if read[p] {
+				wrote = true
+				break
+			}
+		}
+	}
+	if !wrote {
+		return
+	}
+	v, _ := grantsConf.epochs.LoadOrStore(ns, new(atomic.Uint64))
+	v.(*atomic.Uint64).Add(1)
+}
+
 // newCallerGrants returns nil when the fast path does not apply: it is off, or
 // the request is in the root namespace.
 func newCallerGrants(ctx context.Context, claims map[string]interface{}) *callerGrants {
@@ -256,6 +305,7 @@ func newCallerGrants(ctx context.Context, claims map[string]interface{}) *caller
 	}
 	return &callerGrants{
 		ns:      ns,
+		epoch:   grantsEpoch(ns),
 		claims:  claims,
 		caller:  string(caller),
 		answers: make(map[*schema.RuleNode]answer),
@@ -663,7 +713,7 @@ func (g *callerGrants) answerFor(cur schema.Type, rule *schema.RuleNode, tenant 
 		grantsConf.mu.RLock()
 		a, ok := grantsConf.byRule[key]
 		grantsConf.mu.RUnlock()
-		if ok && now.Before(a.until) {
+		if ok && now.Before(a.until) && a.epoch == g.epoch {
 			grantsConf.remembered.Add(1)
 			g.answers[rule] = a
 			return a
@@ -679,7 +729,7 @@ func (g *callerGrants) answerFor(cur schema.Type, rule *schema.RuleNode, tenant 
 	a := g.ask(build)
 	g.answers[rule] = a
 	if grantsConf.ttl > 0 {
-		a.until = now.Add(grantsConf.ttl)
+		a.until, a.epoch = now.Add(grantsConf.ttl), g.epoch
 		grantsConf.mu.Lock()
 		if len(grantsConf.byRule) >= maxCachedGrants {
 			grantsConf.byRule = make(map[ruleKey]answer)
@@ -850,7 +900,7 @@ func (g *callerGrants) ask(build func() (string, bool)) answer {
 		grantsConf.mu.RLock()
 		a, ok := grantsConf.byText[key]
 		grantsConf.mu.RUnlock()
-		if ok && now.Before(a.until) {
+		if ok && now.Before(a.until) && a.epoch == g.epoch {
 			grantsConf.remembered.Add(1)
 			g.byText[query] = a
 			return a
@@ -866,7 +916,7 @@ func (g *callerGrants) ask(build func() (string, bool)) answer {
 	glog.V(2).Infof("partition grants: asked namespace %d, all pass %v, %d pass", g.ns, a.all, len(a.uids))
 	g.byText[query] = a
 	if grantsConf.ttl > 0 {
-		a.until = now.Add(grantsConf.ttl)
+		a.until, a.epoch = now.Add(grantsConf.ttl), g.epoch
 		grantsConf.mu.Lock()
 		if len(grantsConf.byText) >= maxCachedGrants {
 			grantsConf.byText = make(map[string]answer)

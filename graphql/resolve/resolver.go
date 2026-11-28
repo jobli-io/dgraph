@@ -564,6 +564,11 @@ func (r *RequestResolver) Resolve(ctx context.Context, gqlReq *schema.Request) (
 							Err:   err,
 						}
 					}, gqlReq.Query)
+				if discovering(ctx, q) {
+					// no tenant is named: the query is run in the tenants the caller is found in
+					allResolved[storeAt] = r.resolveAcross(ctx, q)
+					return
+				}
 				qctx := withTenantRules(ctx, r.schema, q, nil)
 				allResolved[storeAt] = r.resolvers.queryResolverFor(q).Resolve(planeContext(qctx, q.ConstructedFor()), q)
 			}(q, i)
@@ -628,6 +633,8 @@ func (r *RequestResolver) Resolve(ctx context.Context, gqlReq *schema.Request) (
 			addResult(resp, res)
 			if allSuccessful && res != nil && len(res.Data) > 0 {
 				triggerMutationInvalidation(mctx, m, res.Data, res.Change)
+				forgetPlacesAfter(r.schema, m, res.Change)
+				forgetGrantsAfter(mctx, r.schema, res.Change)
 			}
 		}
 	case op.IsSubscription():

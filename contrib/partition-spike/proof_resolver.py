@@ -28,7 +28,7 @@ CLAIMS_NS = "https://api.jobli.io/jwt/claims"
 AUDIENCE = "urn://api.jobli.io/graphql"
 
 SCHEMA = '''
-type Workspace @auth(
+type Workspace @tenant(claim: "ws", name: "name", discovery: ["*"]) @auth(
   query: { rule: "query ($ws: String) { queryWorkspace(filter: { name: { eq: $ws } }) { name } }" }
 ) {
   id: ID!

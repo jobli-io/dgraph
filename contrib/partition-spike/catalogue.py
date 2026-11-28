@@ -266,10 +266,41 @@ def placed(schema):
     return "\ntype IntegrationApp implements GlobalPhotoOwner\n" in schema
 
 
+# The fields a caller is found by when its token names no workspace, with the claim
+# each is matched to: (the head of the type's declaration, the field's line as written).
+DISCOVERY = (
+    ("\ntype User implements ", "    userId: String @search(by: [hash]) @oldValue\n", "sub"),
+    ("\ntype User implements ", "    email: String! @search(by: [hash, term, regexp])\n", "email"),
+    ("\ntype Plugin implements ", "    clientId: String @search(by: [hash])\n", "azp"),
+)
+
+
+def mark_discovery(schema):
+    """The schema with the fields of DISCOVERY marked @discovery. A field already
+    marked is left as it is."""
+    for head, line, claim in DISCOVERY:
+        if schema.count(head) != 1:
+            raise SystemExit("discovery: expected one declaration starting %r, found %d" % (head.strip(), schema.count(head)))
+        a = schema.index(head)
+        b = schema.index("\n}\n", a)
+        marked_line = line[:-1] + ' @discovery(claim: "%s")\n' % claim
+        if marked_line in schema[a:b]:
+            continue
+        i = schema.find(line, a, b)
+        if i < 0:
+            raise SystemExit("discovery: %r is not in the type starting %r" % (line.strip(), head.strip()))
+        schema = schema[:i] + marked_line + schema[i + len(line):]
+    return schema
+
+
 def place(schema):
-    """The schema with the catalogue placed. A schema already placed is returned as it is."""
-    if placed(schema):
-        return schema
+    """The schema of the target state: the catalogue and the accounts placed in the control
+    plane, and the fields a caller with no workspace named is found by marked. What is
+    already done is left as it is."""
+    return mark_discovery(schema if placed(schema) else _place(schema))
+
+
+def _place(schema):
     s = [schema]
 
     def sub(old, new):

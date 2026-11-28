@@ -2103,6 +2103,59 @@ func tenantDirectiveValidation(sch *ast.Schema, definitions []string) gqlerror.L
 	return errs
 }
 
+// discoveryDirectiveValidation checks a field marked @discovery(claim: "..."): a field
+// a caller is found by when its token names no tenant. A request with no tenant is
+// run in the tenants that hold a record whose field has the value of the caller's
+// claim, so the field is one of a tenant's records, a single String, and indexed for
+// an exact match.
+func discoveryDirectiveValidation(sch *ast.Schema, typ *ast.Definition, field *ast.FieldDefinition,
+	dir *ast.Directive, secrets map[string]x.Sensitive) gqlerror.List {
+	var errs gqlerror.List
+	fail := func(format string, args ...interface{}) {
+		errs = append(errs, gqlerror.ErrorPosf(dir.Position,
+			"Type %s; Field %s: @discovery "+format, append([]interface{}{typ.Name, field.Name}, args...)...))
+	}
+	if a := dir.Arguments.ForName("claim"); a == nil || a.Value == nil || a.Value.Raw == "" {
+		fail("needs the claim of a token whose value the field is matched to.")
+	}
+	if tenantOf(sch) == "" {
+		fail("needs a type with @tenant in the schema: it finds the tenants a caller is in.")
+	}
+	if planeOf(sch, typ) == PlaneControl {
+		fail("is for a field of a tenant's record, and %s is in the control plane.", typ.Name)
+	}
+	if field.Type.Elem != nil || field.Type.NamedType != "String" {
+		fail("is for a single String.")
+	}
+	exact := field.Directives.ForName(idDirective) != nil
+	for _, arg := range getSearchArgs(field) {
+		exact = exact || arg == "hash" || arg == "exact"
+	}
+	if !exact {
+		fail("needs the field to be found by an exact match: @id, or @search(by: [hash]) or [exact].")
+	}
+	return errs
+}
+
+// tenantDiscovery returns the values of @tenant(discovery: [...]): what a token's
+// tenant claim holds when it names no tenant, beside being absent or empty.
+func tenantDiscovery(dir *ast.Directive) []string {
+	if dir == nil {
+		return nil
+	}
+	a := dir.Arguments.ForName("discovery")
+	if a == nil || a.Value == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range a.Value.Children {
+		if c.Value != nil {
+			out = append(out, c.Value.Raw)
+		}
+	}
+	return out
+}
+
 // tenantArg returns a string argument of @tenant, or "".
 func tenantArg(dir *ast.Directive, name string) string {
 	if dir == nil {
