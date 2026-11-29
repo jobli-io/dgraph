@@ -133,7 +133,9 @@ class Stack:
         if self.src == DEV:
             print("today is origin/dev at: %s" % dev_checkout())
         bundle = L.build(os.path.join(self.src, "lambda"), os.path.join(RUN, "lambda-e2e-%s" % self.arm))
-        schema = open(os.path.join(self.src, ".graphql")).read()
+        # SPIKE_SCHEMA: a schema to try in place of the checkout's, for a change that is
+        # not yet in graph/.graphql (the lambda and the suite stay the checkout's)
+        schema = open(os.environ.get("SPIKE_SCHEMA") or os.path.join(self.src, ".graphql")).read()
         self.closed = self.arm == "closed"
         self.identity = self.operator = None
         if self.closed and not REAL:
@@ -330,6 +332,62 @@ def frontend(gateway):
     return out
 
 
+def privileges(gateway):
+    """What a member with no role can do to their own standing (SPIKE_PRIV=1, after the
+    front end's flow, which leaves such a member: the person invited, accepted, bound to
+    nothing). Each step is one request as that member; the owner is only asked for IDs."""
+    def ask(key, document, variables=None, workspace="test"):
+        req = urllib.request.Request(gateway + "/graphql", method="POST", data=json.dumps(
+            {"query": document, "variables": variables or {}}).encode(), headers={
+                "Content-Type": "application/json", "Authorization": "Bearer " + key, "Jobli-Workspace": workspace})
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=120))
+        except urllib.error.HTTPError as e:
+            return {}, "http %s %s" % (e.code, e.read()[:120])
+        return (r.get("data") or {}), "; ".join(e.get("message", "")[:160] for e in r.get("errors") or [])
+
+    out = collections.OrderedDict()
+    owner, member = "test@gorillajobs.app", "discovery-probe@gorillajobs.app"
+    ok, mk = gateway_token(gateway, owner), gateway_token(gateway, member)
+    d, err = ask(ok, "{ queryWorkspace { id } queryUser { id email } queryIAMRole { id name permission } "
+                     "queryIAMBinding { id forRole { name } forUserMember { email } forResource { __typename } } }")
+    users = {u["email"]: u["id"] for u in d.get("queryUser") or [] if u}
+    if member not in users:
+        return {"no member to try with": err or "the front end's flow did not leave one"}
+    admin_role = next((r for r in d.get("queryIAMRole") or [] if r and "_ALL" in (r.get("permission") or [])), None)
+    admin_binding = next((b for b in d.get("queryIAMBinding") or [] if b and (b.get("forResource") or {}).get("__typename") == "Workspace"
+                          and any(r.get("name") == "admin" for r in b.get("forRole") or [])), None)
+    ws_id = (d.get("queryWorkspace") or [{}])[0].get("id")
+
+    def standing(key):
+        d, err = ask(key, "{ queryIAMBinding { forRole { name } forResource { __typename } } queryGroup { id } queryIAMRole { id } }")
+        return err or json.dumps({"bindings": sorted(r.get("name") for b in d.get("queryIAMBinding") or [] if b for r in b.get("forRole") or []),
+                                  "groups seen": len(d.get("queryGroup") or []), "roles seen": len(d.get("queryIAMRole") or [])})
+
+    out["a member with no role, to begin with"] = standing(mk)
+    time.sleep(6)
+    out["... and six seconds later, having done nothing"] = standing(gateway_token(gateway, member))
+    which = os.environ.get("SPIKE_PRIV")                 # bind | user | 1 (both, one after the other)
+    d, err = ask(mk, "mutation($i: [AddAutomationBubbleUpInput!]!) { addAutomationBubbleUp(input: $i) { numUids } }", {"i": [{"depth": 1}]})
+    out["... adds a record of a type that has no rule (AutomationBubbleUp)"] = err or json.dumps(d)
+    if admin_role and ws_id and which != "user":
+        d, err = ask(mk, "mutation($i: [AddIAMBindingInput!]!) { addIAMBinding(input: $i) { numUids } }",
+                     {"i": [{"forResource": {"id": ws_id}, "forUserMember": [{"id": users[member]}], "forRole": [{"id": admin_role["id"]}]}]})
+        out["... binds the admin role to themselves on the workspace (addIAMBinding)"] = err or json.dumps(d)
+        time.sleep(6)                                    # what is remembered of their grants runs out
+        out["... their standing after that"] = standing(gateway_token(gateway, member))
+    if admin_binding and which != "bind":
+        d, err = ask(mk, "mutation($id: [ID!], $b: ID!) { updateUser(input: { filter: { id: $id }, set: { hasIAMBinding: [{ id: $b }] } }) { numUids } }",
+                     {"id": [users[member]], "b": admin_binding["id"]})
+        out["... adds the owner's admin binding to their own user record (updateUser)"] = err or json.dumps(d)
+        time.sleep(6)
+        out["... their standing after that"] = standing(gateway_token(gateway, member))
+    if ws_id:
+        d, err = ask(gateway_token(gateway, member), "mutation($id: [ID!]) { updateWorkspace(input: { filter: { id: $id }, set: { description: \"written by a member with no role\" } }) { numUids } }", {"id": [ws_id]})
+        out["... then writes the workspace record"] = err or json.dumps(d)
+    return out
+
+
 def suite_env():
     """The environment the suite runs in. In a real run it opens its own ngrok tunnel for
     the webhooks it listens for, with the token graph/.env holds (read here, not shown)."""
@@ -383,6 +441,12 @@ def run(arm, extra):
                 front = {"the front end's requests could not be made": repr(e)[:300]}
             for k, v in front.items():
                 print("  front end, no workspace named: %s: %s" % (k, v[:300]), flush=True)
+        if os.environ.get("SPIKE_PRIV") and not REAL:
+            try:
+                for k, v in privileges(s.gateway).items():
+                    print("  privileges: %s: %s" % (k, v[:300]), flush=True)
+            except Exception as e:
+                print("  privileges: the requests could not be made: %r" % e, flush=True)
         why = {}
         for name, action in results.items():
             if action == "fail":

@@ -141,7 +141,8 @@ def main():
         "http://automation:8080", automation).replace("http://agents:8000", agents)
     bundle = L.build()
     # the proof cluster's ports: what the copy holds was written for them
-    args, identity = P.ALPHA_ARGS + ["--graphql", P.LAMBDA], None
+    # SPIKE_DEBUG=1: the alpha answers ?debug=true with the DQL a request compiled to
+    args, identity = P.ALPHA_ARGS + ["--graphql", P.LAMBDA + ("; debug=true" if os.environ.get("SPIKE_DEBUG") else "")], None
     if CLOSED:
         secret, _ = kept("acl-secret", lambda: secrets.token_hex(16))
         identity = (SERVICE, kept("acl-%s" % SERVICE, lambda: secrets.token_hex(12))[1])
