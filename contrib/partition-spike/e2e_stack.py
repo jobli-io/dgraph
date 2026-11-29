@@ -389,6 +389,94 @@ def privileges(gateway):
     return out
 
 
+def automation_rules(gateway):
+    """Who can read and write an automation's steps and actions (SPIKE_AUTO=1, after the
+    front end's flow): the owner, then the member it leaves, with no role, with a role
+    that reads automations, and with one that updates them. Returns what each step gave."""
+    def ask(key, document, variables=None, workspace="test"):
+        req = urllib.request.Request(gateway + "/graphql", method="POST", data=json.dumps(
+            {"query": document, "variables": variables or {}}).encode(), headers={
+                "Content-Type": "application/json", "Authorization": "Bearer " + key, "Jobli-Workspace": workspace})
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=120))
+        except urllib.error.HTTPError as e:
+            return {}, "http %s %s" % (e.code, e.read()[:120])
+        return (r.get("data") or {}), "; ".join(e.get("message", "")[:150] for e in r.get("errors") or [])
+
+    out = collections.OrderedDict()
+    owner, member = "test@gorillajobs.app", "discovery-probe@gorillajobs.app"
+    ok = gateway_token(gateway, owner)
+    d, err = ask(ok, "{ queryWorkspace { id } queryUser { id email } }")
+    users = {u["email"]: u["id"] for u in d.get("queryUser") or [] if u}
+    ws_id = (d.get("queryWorkspace") or [{}])[0].get("id")
+    d, err = ask(ok, 'mutation { addAutomation(input: [{ name: "probe", status: DISABLED, targetType: "Candidate" }]) { automation { id } } }')
+    auto = ((d.get("addAutomation") or {}).get("automation") or [{}])[0].get("id")
+    out["the owner makes an automation"] = err or ("made" if auto else json.dumps(d))
+    if not auto or member not in users:
+        return out
+    ADD = ("mutation($i: [AddAutomationWebhookActionInput!]!) { addAutomationWebhookAction(input: $i) "
+           "{ automationWebhookAction { id forStep { id } } } }")
+    step_of = lambda key, name: [{"url": "https://example.invalid/" + name, "forStep": {"stepKey": name, "name": name, "forAutomation": {"id": auto}}}]
+
+    def add(key, name):
+        d, err = ask(key, ADD, {"i": step_of(key, name)})
+        made = ((d.get("addAutomationWebhookAction") or {}).get("automationWebhookAction") or [None])[0]
+        return made, err
+
+    made, err = add(ok, "first")
+    out["... and a step with a webhook action, as the web app does"] = err or ("made" if made and made.get("forStep") else json.dumps(made))
+    action, step = (made or {}).get("id"), ((made or {}).get("forStep") or {}).get("id")
+    d, err = ask(ok, "mutation($a: ID!) { addAutomationMutationTrigger(input: [{ forAutomation: { id: $a }, events: [UPDATE_CANDIDATE], "
+                     "bubbleUp: { edges: [\"hasNote\"], depth: 1 } }]) { automationMutationTrigger { id bubbleUp { edges depth } } } }", {"a": auto})
+    out["... and a trigger with a bubble-up made under it"] = err or json.dumps(
+        ((d.get("addAutomationMutationTrigger") or {}).get("automationMutationTrigger") or [{}])[0].get("bubbleUp"))
+
+    def can(key):
+        """What this caller can do to the owner's step and action, one request each."""
+        got = collections.OrderedDict()
+        d, err = ask(key, "{ queryAutomationStep { id } queryAutomationWebhookAction { id url } }")
+        got["reads"] = err or "%d steps, %d actions" % (len(d.get("queryAutomationStep") or []), len(d.get("queryAutomationWebhookAction") or []))
+        d, err = ask(key, "{ queryAutomation { steps { id action { __typename ... on AutomationWebhookAction { url } } } } }")
+        got["reads under the automation"] = err or "%d automations, %d steps" % (
+            len(d.get("queryAutomation") or []), sum(len(a.get("steps") or []) for a in d.get("queryAutomation") or [] if a))
+        d, err = ask(key, "mutation($id: [ID!]) { updateAutomationStep(input: { filter: { id: $id }, set: { name: \"renamed\" } }) { numUids } }", {"id": [step]})
+        got["renames the step"] = err or str((d.get("updateAutomationStep") or {}).get("numUids"))
+        d, err = ask(key, "mutation($id: [ID!]) { updateAutomationWebhookAction(input: { filter: { id: $id }, set: { url: \"https://example.invalid/changed\" } }) { numUids } }", {"id": [action]})
+        got["changes the action's url"] = err or str((d.get("updateAutomationWebhookAction") or {}).get("numUids"))
+        new, err = add(key, "by-%d" % (time.time() * 1000 % 100000))
+        got["adds a step with an action"] = (err[:90] if err else "made") if (err or new) else "nothing made"
+        if new and new.get("forStep"):
+            d, err = ask(key, "mutation($a: [ID!], $s: [ID!]) { deleteAutomationWebhookAction(filter: { id: $a }) { numUids } "
+                              "deleteAutomationStep(filter: { id: $s }) { numUids } }", {"a": [new["id"]], "s": [new["forStep"]["id"]]})
+            got["removes what they added"] = err or "%s action, %s step" % ((d.get("deleteAutomationWebhookAction") or {}).get("numUids"),
+                                                                           (d.get("deleteAutomationStep") or {}).get("numUids"))
+        d, err = ask(key, "mutation { addAutomationBubbleUp(input: [{ depth: 1 }]) { numUids } }")
+        got["adds a bubble-up on its own"] = err[:70] if err else json.dumps(d)
+        return json.dumps(got)
+
+    def grant(name, permissions):
+        d, err = ask(ok, "mutation($i: [AddIAMRoleInput!]!) { addIAMRole(input: $i) { iAMRole { id } } }", {"i": [{"name": name, "permission": permissions}]})
+        role = ((d.get("addIAMRole") or {}).get("iAMRole") or [{}])[0].get("id")
+        d2, err2 = ask(ok, "mutation($i: [AddIAMBindingInput!]!) { addIAMBinding(input: $i) { iAMBinding { id } } }",
+                       {"i": [{"forResource": {"id": ws_id}, "forUserMember": [{"id": users[member]}], "forRole": [{"id": role}]}]})
+        binding = ((d2.get("addIAMBinding") or {}).get("iAMBinding") or [{}])[0].get("id")
+        time.sleep(6)                                    # what is remembered of the member's grants runs out
+        return binding, err or err2
+
+    def revoke(binding):
+        ask(ok, "mutation($id: [ID!]) { deleteIAMBinding(filter: { id: $id }) { numUids } }", {"id": [binding]})
+        time.sleep(6)
+
+    out["the owner"] = can(ok)
+    out["a member with no role"] = can(gateway_token(gateway, member))
+    binding, err = grant("reads-automations", ["READ_AUTOMATION"])
+    out["the member with a role that reads automations"] = err or can(gateway_token(gateway, member))
+    revoke(binding)
+    binding, err = grant("updates-automations", ["UPDATE_AUTOMATION"])
+    out["the member with a role that updates automations"] = err or can(gateway_token(gateway, member))
+    return out
+
+
 def suite_env():
     """The environment the suite runs in. In a real run it opens its own ngrok tunnel for
     the webhooks it listens for, with the token graph/.env holds (read here, not shown)."""
@@ -448,6 +536,12 @@ def run(arm, extra):
                     print("  privileges: %s: %s" % (k, v[:300]), flush=True)
             except Exception as e:
                 print("  privileges: the requests could not be made: %r" % e, flush=True)
+        if os.environ.get("SPIKE_AUTO") and not REAL:
+            try:
+                for k, v in automation_rules(s.gateway).items():
+                    print("  automation rules: %s: %s" % (k, v[:900]), flush=True)
+            except Exception as e:
+                print("  automation rules: the requests could not be made: %r" % e, flush=True)
         why = {}
         for name, action in results.items():
             if action == "fail":
