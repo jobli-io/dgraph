@@ -94,6 +94,7 @@ type EntityRepresentations struct {
 // Query/Mutation types and arg names
 const (
 	GetQuery                        QueryType    = "get"
+	DeclaredDiscoveryQuery          QueryType    = "discovery"
 	SimilarByIdQuery                QueryType    = "querySimilarById"
 	SimilarByEmbeddingQuery         QueryType    = "querySimilarByEmbedding"
 	FilterQuery                     QueryType    = "query"
@@ -152,10 +153,13 @@ type Schema interface {
 	TenantNameField() string
 	// TenantDiscovery returns the values of the tenant claim that name no tenant, as
 	// @tenant(discovery: [...]) declares them: a request whose claim holds one, or is
-	// absent or empty, is in discovery. DiscoveryFields returns the fields a caller in
-	// discovery is found by, each with the claim it is matched to (@discovery).
+	// absent or empty, is in discovery. DiscoveryFields returns the fields a caller is
+	// found by, each with the claim it is matched to (@foundBy).
 	TenantDiscovery() []string
 	DiscoveryFields() []DiscoveryField
+	// DiscoveryQuery returns the query declared with @discovery on the field of Query
+	// called name, or nil.
+	DiscoveryQuery(name string) *DiscoveryQuery
 	// HasTenantRules reports whether any rule of the schema is a tenantRule: one
 	// asked of the caller's tenant. TenantRulesOf returns the names of those in the
 	// rules of the named type and, for an interface or union, of the types under it.
@@ -442,6 +446,9 @@ type schema struct {
 	rulePreds     map[string]bool
 	rulePredsAll  bool
 	rulePredsOnce sync.Once
+	// discoveryQueries holds the queries declared with @discovery, by the name of
+	// their field of Query (discovery_query.go).
+	discoveryQueries map[string]*DiscoveryQuery
 	// dgraphPredicate gives us the dgraph predicate corresponding to a typeName + fieldName.
 	// It is pre-computed so that runtime queries and mutations can look it
 	// up quickly.
@@ -524,7 +531,7 @@ func (s *schema) Queries(t QueryType) []string {
 	}
 	var result []string
 	for _, q := range s.schema.Query.Fields {
-		if queryType(q.Name, s.customDirectives["Query"][q.Name]) == t {
+		if s.queryTypeOf(q.Name) == t {
 			result = append(result, q.Name)
 		}
 	}
@@ -1152,6 +1159,9 @@ func AsSchema(s *ast.Schema, ns uint64) (Schema, error) {
 	// Auth rules can't be effectively validated as part of the normal rules -
 	// because they need the fully generated schema to be checked against.
 	var err error
+	if sch.discoveryQueries, err = discoveryQueries(sch); err != nil {
+		return nil, err
+	}
 	sch.authRules, err = authRules(sch)
 	if err != nil {
 		return nil, err
@@ -2493,7 +2503,7 @@ func (f *field) DgraphPredicateForAggregateField() string {
 }
 
 func (q *query) QueryType() QueryType {
-	return queryType(q.Name(), q.op.inSchema.customDirectives["Query"][q.Name()])
+	return q.op.inSchema.queryTypeOf(q.Name())
 }
 
 func (q *query) DQLQuery() string {
@@ -2503,6 +2513,15 @@ func (q *query) DQLQuery() string {
 		}
 	}
 	return ""
+}
+
+// queryTypeOf returns the kind of the Query field name: a declared discovery query,
+// or what its name and its @custom directive make it.
+func (s *schema) queryTypeOf(name string) QueryType {
+	if s.discoveryQueries[name] != nil {
+		return DeclaredDiscoveryQuery
+	}
+	return queryType(name, s.customDirectives["Query"][name])
 }
 
 func queryType(name string, custom *ast.Directive) QueryType {
@@ -3415,7 +3434,7 @@ func (s *schema) TenantDiscovery() []string {
 	return tenantDiscovery(def.Directives.ForName(tenantDirective))
 }
 
-// DiscoveryField is a field marked @discovery: a caller whose token carries Claim is
+// DiscoveryField is a field marked @foundBy: a caller whose token carries Claim is
 // found in the tenants that hold a record with that value under Predicate.
 type DiscoveryField struct {
 	Type, Field, Predicate, Claim string
@@ -3432,7 +3451,7 @@ func (s *schema) DiscoveryFields() []DiscoveryField {
 			continue
 		}
 		for _, f := range def.Fields {
-			dir := f.Directives.ForName(discoveryDirective)
+			dir := f.Directives.ForName(foundByDirective)
 			if dir == nil {
 				continue
 			}
@@ -3445,7 +3464,13 @@ func (s *schema) DiscoveryFields() []DiscoveryField {
 				continue // a field an implementing type inherits is the interface's predicate
 			}
 			seen[pred+"\x00"+claim] = true
-			out = append(out, DiscoveryField{Type: def.Name, Field: f.Name, Predicate: pred, Claim: claim})
+			// the type that declares the field is the one its predicate is named for:
+			// the interface, for a field its implementing types inherit
+			owner := def.Name
+			if i := strings.Index(pred, "."); i > 0 && s.schema.Types[pred[:i]] != nil {
+				owner = pred[:i]
+			}
+			out = append(out, DiscoveryField{Type: owner, Field: f.Name, Predicate: pred, Claim: claim})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

@@ -323,10 +323,10 @@ func TestDiscoverySaysHowACallerWithNoTenantIsFound(t *testing.T) {
 
 	t.Run("the fields, each with its claim, and the values that name no tenant", func(t *testing.T) {
 		sch, err := load(tenant + `
-			interface Member { id: ID! email: String @search(by: [hash]) @discovery(claim: "email") }
-			type User implements Member { userId: String @search(by: [exact]) @discovery(claim: "sub") }
+			interface Member { id: ID! email: String @search(by: [hash]) @foundBy(claim: "email") }
+			type User implements Member { userId: String @search(by: [exact]) @foundBy(claim: "sub") }
 			type Guest implements Member { note: String }
-			type Plugin { clientId: String! @id @discovery(claim: "azp") }`)
+			type Plugin { clientId: String! @id @foundBy(claim: "azp") }`)
 		require.NoError(t, err)
 		require.Equal(t, []string{"*", "any"}, sch.TenantDiscovery())
 		require.Equal(t, []DiscoveryField{
@@ -347,19 +347,19 @@ func TestDiscoverySaysHowACallerWithNoTenantIsFound(t *testing.T) {
 
 	for name, c := range map[string]struct{ schema, want string }{
 		"it needs a tenant type": {
-			`type User { userId: String @search(by: [hash]) @discovery(claim: "sub") }`,
+			`type User { userId: String @search(by: [hash]) @foundBy(claim: "sub") }`,
 			"needs a type with @tenant"},
 		"the field is found by an exact match": {
-			tenant + `type User { userId: String @search(by: [term]) @discovery(claim: "sub") }`,
+			tenant + `type User { userId: String @search(by: [term]) @foundBy(claim: "sub") }`,
 			"found by an exact match"},
 		"the field is a single String": {
-			tenant + `type User { ids: [String] @search(by: [hash]) @discovery(claim: "sub") }`,
+			tenant + `type User { ids: [String] @search(by: [hash]) @foundBy(claim: "sub") }`,
 			"is for a single String"},
 		"the field is of a tenant's record": {
-			tenant + `type App @scope(plane: control) { clientId: String! @id @discovery(claim: "azp") }`,
+			tenant + `type App @scope(plane: control) { clientId: String! @id @foundBy(claim: "azp") }`,
 			"is in the control plane"},
 		"the claim is given": {
-			tenant + `type User { userId: String @search(by: [hash]) @discovery(claim: "") }`,
+			tenant + `type User { userId: String @search(by: [hash]) @foundBy(claim: "") }`,
 			"needs the claim"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -398,4 +398,100 @@ func TestThePredicatesTheRulesRead(t *testing.T) {
 	for _, p := range []string{"Note.text", "Member.nick"} {
 		require.False(t, read[p], "%s is read by no rule", p)
 	}
+}
+
+func TestADeclaredDiscoveryQuery(t *testing.T) {
+	const base = `
+		type Workspace @tenant(claim: "ws", name: "name", discovery: ["*"]) {
+			name: String! @id
+			title: String
+			members: [Member]
+		}
+		type Member {
+			id: ID!
+			email: String! @search(by: [hash]) @foundBy(claim: "email")
+			status: String @search(by: [hash])
+			nick: String @search(by: [hash])
+		}
+		type App @scope(plane: control) { slug: String! @id }
+		type MyWorkspace @remote { name: String! title: String members: [MyStanding] }
+		type MyStanding @remote { status: String }
+		# Dgraph.Authorization {"VerificationKey":"secret","Header":"X-Auth","Namespace":"https://x/claims","Algo":"HS256"}
+	`
+	load := func(query string) (Schema, error) {
+		h, err := NewHandler(base+query, false)
+		if err != nil {
+			return nil, err
+		}
+		return FromString(h.GQLSchema(), 0)
+	}
+	const good = `query ($email: String!, $status: String) {
+		queryWorkspace @cascade(fields: [\"members\"]) {
+			name title
+			members(filter: { and: [{ email: { eq: $email } }, { status: { eq: $status } }] }) { status }
+		}
+	}`
+
+	t.Run("declared, read and described", func(t *testing.T) {
+		sch, err := load(`type Query { myWorkspaces(status: String): [MyWorkspace] @discovery(query: "` + strings.ReplaceAll(good, "\n", " ") + `") }`)
+		require.NoError(t, err)
+		dq := sch.DiscoveryQuery("myWorkspaces")
+		require.NotNil(t, dq)
+		require.Equal(t, []string{"status"}, dq.Args)
+		require.Equal(t, []string{"email"}, dq.Claims)
+		require.Equal(t, "queryWorkspace", dq.Root)
+		require.Equal(t, "MyWorkspace", dq.Returns)
+		require.Equal(t, []string{"myWorkspaces"}, sch.Queries(DeclaredDiscoveryQuery))
+		require.Nil(t, sch.DiscoveryQuery("queryWorkspace"))
+	})
+
+	one := func(q string) string {
+		return `type Query { mine: [MyWorkspace] @discovery(query: "` + strings.ReplaceAll(q, "\n", " ") + `") }`
+	}
+	for name, c := range map[string]struct{ schema, want string }{
+		"it must be anchored to the caller": {
+			one(`query { queryWorkspace { name title members { status } } }`), "not anchored to the caller"},
+		"a filter on a field nobody is found by does not anchor it": {
+			one(`query ($email: String!) { queryWorkspace @cascade { name title members(filter: { nick: { eq: $email } }) { status } } }`),
+			"not anchored to the caller"},
+		"a selection that is not required does not anchor it": {
+			one(`query ($email: String!) { queryWorkspace { name title members(filter: { email: { eq: $email } }) { status } } }`),
+			"not anchored to the caller"},
+		"a test under `or` does not anchor it": {
+			one(`query ($email: String!) { queryWorkspace @cascade { name title members(filter: { or: { email: { eq: $email } } }) { status } } }`),
+			"not anchored to the caller"},
+		"a literal is not the caller": {
+			one(`query { queryWorkspace @cascade { name title members(filter: { email: { eq: \"a@x.test\" } }) { status } } }`),
+			"not anchored to the caller"},
+		"it produces all of its answer": {
+			one(`query ($email: String!) { queryWorkspace @cascade { name members(filter: { email: { eq: $email } }) { status } } }`),
+			"does not produce MyWorkspace.title"},
+		"it is a query of a tenant's records": {
+			one(`query { queryApp { slug } }`), "is in the control plane"},
+		"it is one query": {
+			one(`query ($email: String!) { a: queryWorkspace { name } b: queryWorkspace { name } }`), "one query with one field"},
+		"it is valid against the schema": {
+			one(`query ($email: String!) { queryWorkspace { nope } }`), "the query is not valid"},
+		"an argument is a variable of the query": {
+			`type Query { mine(extra: String): [MyWorkspace] @discovery(query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
+			"the argument extra is not a variable"},
+		"an argument and its variable are declared alike": {
+			`type Query { mine(status: Int): [MyWorkspace] @discovery(query: "query ($email: String!, $status: String) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email }, status: { eq: $status } }) { status } } }") }`,
+			"must be declared alike"},
+		"it answers with a list of a @remote type": {
+			`type Query { mine: [Workspace] @discovery(query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
+			"a list of a @remote type"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(c.schema)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), c.want)
+		})
+	}
+
+	t.Run("only a field of Query declares one", func(t *testing.T) {
+		_, err := load(`type Other { id: ID! x: String @discovery(query: "query { queryWorkspace { name } }") }`)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "goes on a field of Query")
+	})
 }

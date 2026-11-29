@@ -206,7 +206,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 def start_gateway(alpha):
     u = urllib.parse.urlparse(alpha)
     Gateway.upstream = (u.hostname, u.port)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", GATEWAY_PORT), Gateway)
+    server = L.Listener(("127.0.0.1", GATEWAY_PORT), Gateway)
     server.daemon_threads = True
     server.handle_error = lambda request, client_address: None    # a client that hangs up is not news
     threading.Thread(target=server.serve_forever, daemon=True).start()

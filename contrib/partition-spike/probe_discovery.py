@@ -1,10 +1,8 @@
 """Discovery: a query of workspace records by a caller whose token names no workspace
 (spike probe, not a proof: it prints and asserts nothing).
 
-Nothing about who belongs where is kept in the root namespace. With
-`partition-discovery` on, such a query is run in the partitions the caller is found
-in, each under its own rules, and the answers are joined. A caller is found by the
-fields the schema marks @discovery: here a member's user ID (the token's `sub`) and a
+Nothing about who belongs where is kept in the root namespace. A caller is
+found by the fields the schema marks @foundBy: here a member's user ID (the token's `sub`) and a
 member's email (the token's `email`, which is all an invited person has there yet).
 
 A fresh small cluster under the claim-based resolver, with three workspaces that hold
@@ -46,8 +44,8 @@ type Member @auth(query: { or: [
   { rule: "query($email: String!) { queryMember(filter: {email: {eq: $email}}) { email } }" }
 ] }) {
   id: ID!
-  userId: String @search(by: [hash]) @discovery(claim: "sub")
-  email: String! @search(by: [hash]) @discovery(claim: "email")
+  userId: String @search(by: [hash]) @foundBy(claim: "sub")
+  email: String! @search(by: [hash]) @foundBy(claim: "email")
   status: String @search(by: [hash])
   role: String
   inWorkspace: Workspace!
@@ -59,6 +57,31 @@ type Note @auth(query: %s) {
   inWorkspace: Workspace!
 }
 
+# What a person may read with no workspace named: these two queries, and nothing else
+# when discovery is "declared". Each is run in the workspaces the caller is found in.
+type MyWorkspace @remote { name: String! title: String owner: MyMember members: [MyMember] }
+type MyMember @remote { email: String status: String role: String }
+type MyInvitation @remote { email: String status: String inWorkspace: MyWorkspaceName }
+type MyWorkspaceName @remote { name: String title: String }
+
+type Query {
+  myWorkspaces: [MyWorkspace] @discovery(query: """
+    query ($email: String!) {
+      queryWorkspace @cascade(fields: ["members"]) {
+        name title
+        owner { email status role }
+        members(filter: { email: { eq: $email }, status: { eq: "ACTIVE" } }) { email status role }
+      }
+    }""")
+  myInvitations(status: String): [MyInvitation] @discovery(query: """
+    query ($email: String!, $status: String) {
+      queryMember(filter: { email: { eq: $email }, status: { eq: $status } }) {
+        email status
+        inWorkspace { name title }
+      }
+    }""")
+}
+
 # Dgraph.Authorization {"VerificationKey":"%s","Header":"%s","Algo":"HS256","Namespace":"%s","Audience":["%s"]}
 ''' % (IN % "Member", IN % "Note", R.SECRET, R.HEADER, R.CLAIMS_NS, R.AUDIENCE)
 
@@ -67,6 +90,8 @@ PEOPLE = {
     "globex": [("gina", "ACTIVE", "owner"), ("ann", "ACTIVE", "reader")],
     "initech": [("ivan", "ACTIVE", "owner"), ("ann", "INVITED", "reader")],
 }
+DECLARED = ('{ myWorkspaces { name owner { email } members { status role } } '
+            'myInvitations(status: "INVITED") { status inWorkspace { name title } } }')
 LIST = ('{ queryWorkspace { name title owner { email } members(filter: {email: {eq: "%s@example.test"}}) { status role } } }')
 INVITES = '{ queryMember(filter: {status: {eq: "INVITED"}}) { email status inWorkspace { name title } } }'
 
@@ -129,6 +154,17 @@ def run(label, flags):
             print("    its invitations, with the workspace:  %s" % short(d.get("queryMember") if isinstance(d, dict) else d))
             d, _ = ask(c, token("*", who), "{ aggregateMember { count } queryNote { text } }")
             print("    member records it may read, and notes: %s" % short(d))
+        print("\n  the declared queries:")
+        for who in ("ann", "bob", "carl"):
+            d, cold = ask(c, token("*", who), DECLARED)
+            _, warm = ask(c, token("*", who), DECLARED)
+            print("    %s, naming no workspace: %s" % (who, short(d, 560)))
+            print("      first time %.0f ms, again %.1f ms" % (cold, warm))
+        d, _ = ask(c, token("acme", "ann"), DECLARED)
+        print("    ann, naming acme: %s" % ("the same as with none named" if d == ask(c, token("*", "ann"), DECLARED)[0] else short(d, 400)))
+        d, _ = ask(c, token("*", "ann"), '{ a: myWorkspaces { n: name __typename } }')
+        print("    ann, taking only the name, under another name: %s" % short(d))
+
         d, _ = ask(c, token("*", "ann"), '{ a: getWorkspace(name: "globex") { name title } b: getWorkspace(name: "initech") { name } }')
         print("\n  ann asks for globex and for initech by name, naming no workspace: %s" % short(d))
         d, _ = ask(c, token(None, "ann"), "{ queryWorkspace { name } }")
@@ -149,8 +185,11 @@ def run(label, flags):
 
 def main():
     base = "partition-namespaces=true; partition-resolver=jwt; partition-dir-ttl=30s"
-    run("partition-discovery off:", base)
-    run("partition-discovery on:", base + "; partition-discovery=true; partition-discovery-ttl=30s")
+    run("partition-discovery unset: a read with no workspace named stays in the root namespace", base + "; partition-discovery-ttl=30s")
+    run("partition-discovery=open: any read with no workspace named is run where the caller is found",
+        base + "; partition-discovery=open; partition-discovery-ttl=30s")
+    run("partition-discovery=declared: only the declared queries reach the workspaces",
+        base + "; partition-discovery=declared; partition-discovery-ttl=30s")
 
 
 if __name__ == "__main__":

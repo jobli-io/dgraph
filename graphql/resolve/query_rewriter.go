@@ -179,7 +179,11 @@ func (qr *queryRewriter) Rewrite(
 		isSelective:         isSelective,
 		allowedTypesForEdge: make(map[string][]string),
 	}
-	if gqlQuery.QueryType() != schema.PasswordQuery {
+	if declaredRead(ctx) {
+		// SPIKE: a query the schema declares with @discovery is run as a rule is: the
+		// types' rules are not applied to it (partition_discovery_query.go).
+		authRw.selector = func(schema.Type) *schema.RuleNode { return nil }
+	} else if gqlQuery.QueryType() != schema.PasswordQuery {
 		authRw.grants = newCallerGrants(ctx, customClaims.AuthVariables)
 		authRw.grants.askTogether(gqlQuery, authRw.selector)
 	}

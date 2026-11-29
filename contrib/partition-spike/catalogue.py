@@ -276,14 +276,14 @@ DISCOVERY = (
 
 
 def mark_discovery(schema):
-    """The schema with the fields of DISCOVERY marked @discovery. A field already
+    """The schema with the fields of DISCOVERY marked @foundBy. A field already
     marked is left as it is."""
     for head, line, claim in DISCOVERY:
         if schema.count(head) != 1:
             raise SystemExit("discovery: expected one declaration starting %r, found %d" % (head.strip(), schema.count(head)))
         a = schema.index(head)
         b = schema.index("\n}\n", a)
-        marked_line = line[:-1] + ' @discovery(claim: "%s")\n' % claim
+        marked_line = line[:-1] + ' @foundBy(claim: "%s")\n' % claim
         if marked_line in schema[a:b]:
             continue
         i = schema.find(line, a, b)
@@ -293,11 +293,164 @@ def mark_discovery(schema):
     return schema
 
 
+# What a person may read of the workspaces with none named: the queries declared here,
+# each run in the workspaces the person is found in. The answers keep the field names
+# the web app reads today, so its documents change only at their root.
+DISCOVERY_TYPES = '''"""
+A workspace as a person sees it before entering it: who owns it, and the person's own
+standing and roles in it. Answer of the discovery query myWorkspaces.
+"""
+type MyWorkspace @remote {
+    id: ID!
+    name: String!
+    displayName: String
+    deleted: Boolean
+    hasPhoto: MyWorkspacePhoto
+    ownedBy: MyWorkspacePerson
+    hasUser: [MyWorkspaceUser]
+}
+
+type MyWorkspacePhoto @remote {
+    id: ID!
+    image: String
+    imageSmall: String
+}
+
+type MyWorkspacePerson @remote {
+    id: ID!
+    email: String
+    displayName: String
+}
+
+type MyWorkspaceUser @remote {
+    id: ID!
+    email: String
+    status: UserStatus
+    hasIAMBinding: [MyWorkspaceBinding]
+}
+
+type MyWorkspaceBinding @remote {
+    forRole: [MyWorkspaceRole]
+}
+
+type MyWorkspaceRole @remote {
+    id: ID!
+    name: String
+}
+
+"""
+An invitation as the person invited sees it, with the workspace it is from. Answer of
+the discovery query myInvitations.
+"""
+type MyInvitation @remote {
+    id: ID!
+    status: UserInvitationStatus
+    deleted: Boolean
+    expiry: DateTime
+    message: String
+    forUser: MyInvitedUser
+}
+
+type MyInvitedUser @remote {
+    id: ID!
+    email: String
+    firstName: String
+    lastName: String
+    displayName: String
+    userId: String
+    status: UserStatus
+    inWorkspace: MyInvitingWorkspace
+}
+
+type MyInvitingWorkspace @remote {
+    id: ID!
+    name: String!
+    displayName: String
+    hasPhoto: MyInvitingWorkspacePhoto
+    createdBy: MyWorkspacePerson
+}
+
+type MyInvitingWorkspacePhoto @remote {
+    id: ID!
+    imageSmall: String
+}
+
+'''
+
+DISCOVERY_QUERIES = '''    """
+    The workspaces the caller is an active user of, each with its owner and the caller's
+    own user record and roles there. Answered from the workspaces themselves, whichever
+    workspace the request names, or none.
+    """
+    myWorkspaces: [MyWorkspace] @discovery(query: """
+        query ($email: String!) {
+            queryWorkspace(filter: { and: { deleted: false } }) @cascade(fields: ["hasUser"]) {
+                id
+                name
+                displayName
+                deleted
+                hasPhoto { id image imageSmall }
+                ownedBy { id email displayName }
+                hasUser(filter: { and: [{ email: { eq: $email } }, { status: { eq: ACTIVE } }] }) {
+                    id
+                    email
+                    status
+                    hasIAMBinding { forRole { id name } }
+                }
+            }
+        }
+    """)
+
+    """
+    The invitations sent to the caller's email, each with the workspace it is from: all
+    of them, those that expire after a time, or the ones with the given IDs.
+    """
+    myInvitations(id: [ID!], expiry: DateTime): [MyInvitation] @discovery(query: """
+        query ($email: String!, $id: [ID!], $expiry: DateTime) {
+            queryUserInvitation(filter: { id: $id, expiry: { gt: $expiry } }) @cascade(fields: ["id", "forUser"]) {
+                id
+                status
+                deleted
+                expiry
+                message
+                forUser(filter: { email: { eq: $email } }) @cascade(fields: ["id"]) {
+                    id
+                    email
+                    firstName
+                    lastName
+                    displayName
+                    userId
+                    status
+                    inWorkspace {
+                        id
+                        name
+                        displayName
+                        hasPhoto { id imageSmall }
+                        createdBy { id email displayName }
+                    }
+                }
+            }
+        }
+    """)
+
+'''
+
+
+def declare_discovery(schema):
+    """The schema with the discovery queries declared. One that has them is left as it is."""
+    if "    myWorkspaces: [MyWorkspace] @discovery(" in schema:
+        return schema
+    head = "\ntype Query {\n"
+    if schema.count(head) != 1:
+        raise SystemExit("discovery: expected one `type Query {`, found %d" % schema.count(head))
+    return schema.replace(head, "\n" + DISCOVERY_TYPES + "type Query {\n" + DISCOVERY_QUERIES, 1)
+
+
 def place(schema):
     """The schema of the target state: the catalogue and the accounts placed in the control
-    plane, and the fields a caller with no workspace named is found by marked. What is
-    already done is left as it is."""
-    return mark_discovery(schema if placed(schema) else _place(schema))
+    plane, the fields a caller is found by marked, and the queries a caller may make with no
+    workspace named declared. What is already done is left as it is."""
+    return declare_discovery(mark_discovery(schema if placed(schema) else _place(schema)))
 
 
 def _place(schema):

@@ -157,8 +157,14 @@ def frontend(gateway):
             return None, "http %s %s" % (e.code, e.read()[:120])
         return (r.get("data") or {}), "; ".join(e.get("message", "")[:140] for e in r.get("errors") or [])
 
-    def workspaces(key, email):
-        d, err = ask(key, "*", P.app_query("api/workspace.ts", "QUERY_WORKSPACE_BY_EMAIL"), {"email": email})
+    BY_EMAIL = P.app_query("api/workspace.ts", "QUERY_WORKSPACE_BY_EMAIL")
+    INVITES = P.app_query("api/userInvitation.ts", "QUERY_USER_INVITATION")
+    # the same fields, asked of the query the schema declares for a caller with no workspace
+    MINE = ("{ data: myWorkspaces { deleted id name displayName hasPhoto { id image imageSmall } ownedBy { id email } "
+            "hasUser { id email status hasIAMBinding { forRole { id name } } } } }")
+
+    def workspaces(key, email, document=None, workspace="*"):
+        d, err = ask(key, workspace, document or BY_EMAIL, {"email": email})
         rows = sorted(((w.get("name"), "owned" if (w.get("ownedBy") or {}).get("email") == email else "shared",
                         [(u.get("status"), sorted(r.get("name") for b in u.get("hasIAMBinding") or [] for r in (
                             b.get("forRole") if isinstance(b.get("forRole"), list) else [b.get("forRole")]) if r))
@@ -169,6 +175,17 @@ def frontend(gateway):
     owner, invited = "test@gorillajobs.app", "discovery-probe@gorillajobs.app"
     ok, ik = gateway_token(gateway, owner), gateway_token(gateway, invited)
     out["the owner's workspaces, with who owns each and the owner's roles"] = workspaces(ok, owner)
+    declared = "Cannot query field" not in workspaces(ok, owner, MINE)
+
+    def also(label, old, key, email, workspace="*"):
+        """The declared query's answer beside the old document's, where the schema declares one."""
+        if declared:
+            new = workspaces(key, email, MINE, workspace)
+            out[label] = "the same as the web app's document gives" if new == old else "differs from the web app's document: %s" % new
+
+    also("... by the declared query myWorkspaces", out["the owner's workspaces, with who owns each and the owner's roles"], ok, owner)
+    also("... by the declared query, from inside the workspace test",
+         out["the owner's workspaces, with who owns each and the owner's roles"], ok, owner, "test")
     out["the invited person's workspaces, before"] = workspaces(ik, invited)
     expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 15 * 86400))
     d, err = ask(ok, "test", P.app_query("api/userInvitation.ts", "ADD_USER_INVITATION"), {"input": [{
@@ -178,9 +195,21 @@ def frontend(gateway):
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "QUERY_USER_INVITATION"), {"email": [invited], "expiry": now})
     found = (d or {}).get("data") or []
-    out["the invited person's invitations, with the workspace"] = err or json.dumps(sorted(
-        (i.get("status"), ((i.get("forUser") or {}).get("inWorkspace") or {}).get("name")) for i in found))
+    brief = lambda rows: json.dumps(sorted(
+        (i.get("status"), ((i.get("forUser") or {}).get("inWorkspace") or {}).get("name")) for i in rows))
+    out["the invited person's invitations, with the workspace"] = err or brief(found)
     inv = found[0]["id"] if found else None
+    if declared:
+        fields = "{ id status deleted expiry forUser { id email inWorkspace { id name displayName } } }"
+        d, err = ask(ik, "*", "query($expiry: DateTime) { data: myInvitations(expiry: $expiry) %s }" % fields, {"expiry": now})
+        mine = (d or {}).get("data") or []
+        out["... by the declared query myInvitations"] = err or (
+            "the same as the web app's document gives" if brief(mine) == brief(found) and [i["id"] for i in mine] == [i["id"] for i in found]
+            else "DIFFERENT: %s" % brief(mine))
+        d, err = ask(ik, "*", "query($id: [ID!]) { data: myInvitations(id: $id) %s }" % fields, {"id": [inv] if inv else []})
+        out["... and the one invitation by its ID"] = err or brief((d or {}).get("data") or [])
+        d, err = ask(ok, "*", "query($expiry: DateTime) { data: myInvitations(expiry: $expiry) %s }" % fields, {"expiry": now})
+        out["... asked by the owner, who is not the one invited"] = err or brief((d or {}).get("data") or [])
     if inv:
         d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "GET_USER_INVITATION"), {"id": inv})
         g = (d or {}).get("getUserInvitation") or {}
@@ -189,7 +218,9 @@ def frontend(gateway):
         d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "ANSWER_USER_INVITATION"), {"invitationId": inv, "accept": True})
         out["the invited person accepts"] = err or json.dumps((d or {}).get("answerUserInvitation"))
         time.sleep(1)
-        out["the invited person's workspaces, after"] = workspaces(gateway_token(gateway, invited), invited)
+        after = gateway_token(gateway, invited)
+        out["the invited person's workspaces, after"] = workspaces(after, invited)
+        also("... by the declared query myWorkspaces, after", out["the invited person's workspaces, after"], after, invited)
     return out
 
 
@@ -285,7 +316,11 @@ def compare():
     fa, fb = a.get("frontend") or {}, b.get("frontend") or {}
     if fa or fb:
         print("\nthe web app's own requests with no workspace named, after the suite:")
-        for k in list(fa) + [k for k in fb if k not in fa]:
+        for k in fb if fb else fa:
+            if k not in fa:
+                # a query only the target's schema declares
+                print("  %s: %s" % (k, str(fb.get(k))[:260]))
+                continue
             same = fa.get(k) == fb.get(k)
             print("  %s: %s" % (k, "the same in both" if same else "DIFFERENT"))
             print("      today:  %s" % str(fa.get(k))[:260])

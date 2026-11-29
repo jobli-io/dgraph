@@ -448,7 +448,7 @@ func nameCheck(schema *ast.Schema, defn *ast.Definition) gqlerror.List {
 			for _, fld := range defn.Fields {
 				// If we find any query or mutation field defined without a @custom/@lambda
 				// directive, that is an error for us.
-				if !hasCustomOrLambda(fld) {
+				if !hasCustomOrLambda(fld) && !(defn.Name == "Query" && fld.Directives.ForName(discoveryDirective) != nil) {
 					return []*gqlerror.Error{gqlerror.ErrorPosf(defn.Position,
 						"GraphQL Query and Mutation types are only allowed to have fields "+
 							"with @custom/@lambda directive. Other fields are built automatically for"+
@@ -2103,17 +2103,17 @@ func tenantDirectiveValidation(sch *ast.Schema, definitions []string) gqlerror.L
 	return errs
 }
 
-// discoveryDirectiveValidation checks a field marked @discovery(claim: "..."): a field
-// a caller is found by when its token names no tenant. A request with no tenant is
-// run in the tenants that hold a record whose field has the value of the caller's
-// claim, so the field is one of a tenant's records, a single String, and indexed for
-// an exact match.
-func discoveryDirectiveValidation(sch *ast.Schema, typ *ast.Definition, field *ast.FieldDefinition,
+// foundByDirectiveValidation checks a field marked @foundBy(claim: "..."): a field a
+// caller is found by. A read across tenants (a discovery query, or a request that
+// names no tenant) is run in the tenants that hold a record whose field has the
+// value of the caller's claim, so the field is one of a tenant's records, a single
+// String, and indexed for an exact match.
+func foundByDirectiveValidation(sch *ast.Schema, typ *ast.Definition, field *ast.FieldDefinition,
 	dir *ast.Directive, secrets map[string]x.Sensitive) gqlerror.List {
 	var errs gqlerror.List
 	fail := func(format string, args ...interface{}) {
 		errs = append(errs, gqlerror.ErrorPosf(dir.Position,
-			"Type %s; Field %s: @discovery "+format, append([]interface{}{typ.Name, field.Name}, args...)...))
+			"Type %s; Field %s: @foundBy "+format, append([]interface{}{typ.Name, field.Name}, args...)...))
 	}
 	if a := dir.Arguments.ForName("claim"); a == nil || a.Value == nil || a.Value.Raw == "" {
 		fail("needs the claim of a token whose value the field is matched to.")
@@ -2135,6 +2135,24 @@ func discoveryDirectiveValidation(sch *ast.Schema, typ *ast.Definition, field *a
 		fail("needs the field to be found by an exact match: @id, or @search(by: [hash]) or [exact].")
 	}
 	return errs
+}
+
+// discoveryDirectiveValidation checks where @discovery(query: "...") is: on a field
+// of Query. The query it carries is checked against the finished schema, when the
+// schema is loaded (discovery_query.go).
+func discoveryDirectiveValidation(sch *ast.Schema, typ *ast.Definition, field *ast.FieldDefinition,
+	dir *ast.Directive, secrets map[string]x.Sensitive) gqlerror.List {
+	if typ.Name != "Query" {
+		return gqlerror.List{gqlerror.ErrorPosf(dir.Position,
+			"Type %s; Field %s: @discovery declares a query that is read across tenants, and goes on a field of Query.",
+			typ.Name, field.Name)}
+	}
+	if a := dir.Arguments.ForName("query"); a == nil || a.Value == nil || strings.TrimSpace(a.Value.Raw) == "" {
+		return gqlerror.List{gqlerror.ErrorPosf(dir.Position,
+			"Type %s; Field %s: @discovery needs the query to run in each tenant the caller is found in.",
+			typ.Name, field.Name)}
+	}
+	return nil
 }
 
 // tenantDiscovery returns the values of @tenant(discovery: [...]): what a token's

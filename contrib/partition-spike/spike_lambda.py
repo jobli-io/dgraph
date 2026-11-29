@@ -42,6 +42,14 @@ module.exports = config;
 """
 
 
+class Listener(http.server.ThreadingHTTPServer):
+    """A local server that does not turn connections away under a burst: the standard one
+    queues five. (Tried as the cause of the 36 second stalls in the end-to-end runs; they
+    are still there with it, so it is not the cause, or not the only one.)"""
+    request_queue_size = 512
+    daemon_threads = True
+
+
 def build(src=None, work=None):
     """The whole lambda bundle, as `npm run build:dev` makes it, written outside the repository.
     src is the lambda directory to build (this checkout's by default), work where to put it."""
@@ -135,7 +143,7 @@ class Tap:
                 pass
 
         for port, handler in ((TAP_PORT, Forward), (SINK_PORT, Sink)):
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+            server = Listener(("127.0.0.1", port), handler)
             server.daemon_threads = True
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.servers.append(server)
@@ -171,6 +179,9 @@ def start(bundle, as_caller, notify=True):
         env.update(GATEWAY_INTERNAL="http://host.docker.internal:%d" % SINK_PORT, GATEWAY_INTERNAL_ADMIN_KEY="spike")
     cmd = ["docker", "run", "-d", "--name", NAME, "-p", "127.0.0.1:%d:8686" % P.LAMBDA_PORT,
            "--add-host", "host.docker.internal:host-gateway", "--dns", "127.0.0.1",
+           # No name server answers there, which is the point: nothing outside is reached. A
+           # look-up is made to give up after a second, not the resolver's default.
+           "--dns-opt", "timeout:1", "--dns-opt", "attempts:1",
            "-v", "%s:/app/script/script.js:ro" % bundle,
            "-v", "%s:/app/ecosystem.config.js:ro" % os.path.join(LAMBDA_SRC, "ecosystem.config.js")]
     for k, v in env.items():

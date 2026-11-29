@@ -46,6 +46,7 @@ const (
 	postValidateDirective        = "postValidate"
 	referenceScopeDirective      = "referenceScope"
 	tenantDirective              = "tenant"
+	foundByDirective             = "foundBy"
 	discoveryDirective           = "discovery"
 	grantsDirective              = "grants"
 	accessDirective              = "access"
@@ -358,7 +359,8 @@ directive @tenant(claim: String, name: String, discovery: [String!]) on OBJECT
 directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
-directive @discovery(claim: String!) on FIELD_DEFINITION
+directive @foundBy(claim: String!) on FIELD_DEFINITION
+directive @discovery(query: String!) on FIELD_DEFINITION
 directive @oldValue(fields: [String!], first: Int, sort: String) on FIELD_DEFINITION
 directive @withSubscription on OBJECT | INTERFACE | FIELD_DEFINITION
 directive @secret(field: String!, pred: String) on OBJECT | INTERFACE
@@ -413,7 +415,8 @@ directive @tenant(claim: String, name: String, discovery: [String!]) on OBJECT
 directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
-directive @discovery(claim: String!) on FIELD_DEFINITION
+directive @foundBy(claim: String!) on FIELD_DEFINITION
+directive @discovery(query: String!) on FIELD_DEFINITION
 directive @oldValue(fields: [String!], first: Int, sort: String) on FIELD_DEFINITION
 directive @withSubscription on OBJECT | INTERFACE | FIELD_DEFINITION
 directive @secret(field: String!, pred: String) on OBJECT | INTERFACE
@@ -716,6 +719,7 @@ var directiveValidators = map[string]directiveValidator{
 	validateDirective:          validateDirectiveValidation,
 	referenceScopeDirective:    ValidatorNoOp, // type-level; the path is checked in referenceScopeDirectiveValidation (typeValidations)
 	tenantDirective:            ValidatorNoOp, // type-level; checked across the schema in tenantDirectiveValidation
+	foundByDirective:           foundByDirectiveValidation,
 	discoveryDirective:         discoveryDirectiveValidation,
 	grantsDirective:            ValidatorNoOp, // type-level; checked across the schema in tenantDirectiveValidation
 	accessDirective:            ValidatorNoOp, // type-level; the rule it marks is checked in accessDirectiveValidation (typeValidations)

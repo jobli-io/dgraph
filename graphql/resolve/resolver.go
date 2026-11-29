@@ -240,6 +240,13 @@ func (rf *resolverFactory) WithConventionResolvers(
 		})
 	}
 
+	for _, q := range s.Queries(schema.DeclaredDiscoveryQuery) {
+		rf.WithQueryResolver(q, func(q schema.Query) QueryResolver {
+			// the query it declares is an ordinary read, run where the caller is found
+			return &declaredDiscoveryResolver{inner: NewQueryResolver(fns.Qrw, fns.Ex)}
+		})
+	}
+
 	for _, q := range s.Queries(schema.EntitiesQuery) {
 		rf.WithQueryResolver(q, func(q schema.Query) QueryResolver {
 			return NewEntitiesQueryResolver(fns.Qrw, fns.Ex)
@@ -567,6 +574,10 @@ func (r *RequestResolver) Resolve(ctx context.Context, gqlReq *schema.Request) (
 				if discovering(ctx, q) {
 					// no tenant is named: the query is run in the tenants the caller is found in
 					allResolved[storeAt] = r.resolveAcross(ctx, q)
+					return
+				}
+				if err := undeclaredDiscovery(ctx, q); err != nil {
+					allResolved[storeAt] = EmptyResult(q, err)
 					return
 				}
 				qctx := withTenantRules(ctx, r.schema, q, nil)

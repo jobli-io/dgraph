@@ -320,9 +320,11 @@ they form a Raft group and provide synchronous replication.
 			"from a caller the partition's rules show no record that can hold a grant. Covers every "+
 			"kind of request, DQL included.").
 		Flag("partition-door-ttl", "SPIKE: how long the partition's answer about a token is believed.").
-		Flag("partition-discovery", "SPIKE: with partition-resolver=jwt, a query of a tenant's records by a "+
-			"caller whose token names no tenant is run in the partitions the caller is found in "+
-			"(the schema's @discovery fields), each under its own rules, and the answers are joined.").
+		Flag("partition-discovery", "SPIKE: with partition-resolver=jwt, what a read of a tenant's records does "+
+			"when its caller's token names no tenant. open: it is run in the partitions the caller is found in "+
+			"(the schema's @foundBy fields), each under its own rules, and the answers are joined. declared: it is "+
+			"refused, and only the queries the schema declares with @discovery reach the tenants. Unset: it reads "+
+			"the root namespace. The declared queries are answered in every mode.").
 		Flag("partition-discovery-ttl", "SPIKE: how long where a caller is found is believed.").
 		Flag("partition-new-predicates", "SPIKE: with partition-namespaces, a mutation in a partition "+
 			"that names a predicate the template does not have defines it in the template, as a mutation "+
@@ -906,9 +908,10 @@ func run() {
 		default:
 			glog.Fatalf("unknown partition-resolver %q: use header, jwt or acl", resolver)
 		}
-		if featureFlagsConf.GetBool("partition-discovery") {
-			resolve.EnablePartitionDiscovery(featureFlagsConf.GetDuration("partition-discovery-ttl"))
-			glog.Infof("SPIKE: a query with no tenant named is run in the partitions its caller is found in")
+		resolve.SetPartitionDiscovery(featureFlagsConf.GetString("partition-discovery"),
+			featureFlagsConf.GetDuration("partition-discovery-ttl"))
+		if mode := featureFlagsConf.GetString("partition-discovery"); mode != "" && mode != "false" {
+			glog.Infof("SPIKE: partition discovery is %q for a read that names no tenant", mode)
 		}
 		if featureFlagsConf.GetBool("partition-fast-path") {
 			resolve.EnablePartitionGrants(featureFlagsConf.GetDuration("partition-grants-ttl"),

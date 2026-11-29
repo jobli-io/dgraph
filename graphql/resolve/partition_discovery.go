@@ -43,8 +43,13 @@ import (
 // and a field resolved by custom logic, stays in the root namespace.
 
 var discoveryConf struct {
-	on  bool
-	ttl time.Duration
+	// on: a read of a tenant's records by a request that names no tenant is run in the
+	// tenants its caller is found in, whatever the query (the open way, as where
+	// every tenant shares a namespace). declaredOnly: such a read is refused, and only
+	// the queries the schema declares with @discovery reach the tenants.
+	on           bool
+	declaredOnly bool
+	ttl          time.Duration
 
 	mu    sync.RWMutex
 	found map[string]foundPlaces
@@ -62,12 +67,21 @@ type foundPlaces struct {
 
 const maxCachedPlaces = 20000
 
-// EnablePartitionDiscovery turns discovery on. Where a caller is found is believed
-// for ttl: a caller added to a tenant is not shown it by discovery until then.
-func EnablePartitionDiscovery(ttl time.Duration) {
+// SetPartitionDiscovery says how a request that names no tenant reads the tenants'
+// records: "open" runs any read in the tenants its caller is found in; "declared"
+// refuses any but the queries the schema declares with @discovery; anything else
+// leaves such a read in the root namespace, where a tenant's records are not. The
+// declared queries are run whatever the mode. Where a caller is found is believed
+// for ttl: a caller added to a tenant is not found there until then, unless a
+// mutation that could have changed it was seen (forgetPlacesAfter).
+func SetPartitionDiscovery(mode string, ttl time.Duration) {
 	discoveryConf.ttl = ttl
+	discoveryConf.on = mode == "open" || mode == "true"
+	discoveryConf.declaredOnly = mode == "declared"
+}
+
+func init() {
 	discoveryConf.found = make(map[string]foundPlaces)
-	discoveryConf.on = true
 }
 
 // PartitionDiscoveryStats returns how many times the partitions were asked where a
@@ -85,7 +99,7 @@ func PartitionDiscoveryStats() (looks, probes uint64) {
 // A write that does not come through a GraphQL mutation (hand-written DQL) is not
 // seen here: what it changes is found after the ttl.
 func forgetPlacesAfter(sch schema.Schema, m schema.Mutation, change *Change) {
-	if !discoveryConf.on || discoveryConf.ttl <= 0 || sch == nil {
+	if discoveryConf.ttl <= 0 || sch == nil {
 		return
 	}
 	fields := sch.DiscoveryFields()
