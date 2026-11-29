@@ -26,6 +26,8 @@ Two arms, the same test code in both:
   python3 e2e_stack.py run target
   python3 e2e_stack.py up target          # the stack, until Ctrl-C, with the go test line to use
   python3 e2e_stack.py compare            # scenario by scenario, today against target
+  python3 e2e_stack.py run target --real  # as `make test`: the real dev gateway, the tunnel, lambda
+                                          # as dev has it and an automation service of its own
 
 What a run found is kept in .spike-cache/run/e2e-<arm>.json, with the suite's whole
 output beside it in e2e-<arm>.log.
@@ -47,9 +49,23 @@ os.environ.setdefault("SPIKE_SLOT", "1")
 
 import proof_real as P
 import probe_target_lambda as T
+import real_services as RS
 import spike_lambda as L
 import target_state as TS
 from spikelib import Cluster
+
+# --real: the suite as `make test` runs it. The real dev gateway signs the tokens (Firebase
+# for the people, the gateway's OAuth for the clients) and sends each request, by its
+# X-Rewrite-Target, through the ngrok tunnel to this stack's alpha (the router of
+# graph/docker-compose.partition.yml, path /e2e/graphql). Lambda runs as the dev lambda
+# does, and an automation service of this stack's own reaches it the same way.
+REAL = "--real" in sys.argv
+if REAL:
+    sys.argv.remove("--real")
+REAL_GATEWAY = "https://api.dev.jobli.io"
+REAL_TARGET = "https://jobli.au.ngrok.io/e2e/graphql"
+AUTOMATION, AUTOMATION_PORT = "jobli-automation-e2e", 8093
+FIREBASE_ADMIN = "authserver@adept-bastion-283602.iam.gserviceaccount.com"     # as graph/Makefile's `test`
 
 GRAPH = os.path.join(P.JOBLI, "graph")
 DEV = os.path.join(P.ROOT, "run", "graph-dev")           # origin/dev, checked out for the today arm
@@ -96,7 +112,14 @@ class Stack:
         schema = open(os.path.join(self.src, ".graphql")).read()
         self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA])
         self.tap = L.Tap(c.alpha_http(0)).start()
-        L.start(bundle, self.as_caller)
+        if REAL:
+            automation = RS.start_automation(AUTOMATION, AUTOMATION_PORT, REAL_TARGET)
+            # the schema names the automation and agent services as the compose network does;
+            # this alpha is on the host (as `make deploy-schema` rewrites them for a deployment)
+            schema = schema.replace("http://automation:8080", automation).replace("http://agents:8000", "http://localhost:8000")
+            L.start(bundle, self.as_caller, real="http://host.docker.internal:%d" % AUTOMATION_PORT)
+        else:
+            L.start(bundle, self.as_caller)
         c.start()
         c.wait_ready(0, timeout=300)
         r = c.admin("mutation($s: String!) { updateGQLSchema(input: { set: { schema: $s } }) { gqlSchema { id } } }",
@@ -116,18 +139,25 @@ class Stack:
         c.flags = self.flags
         P.restart(c)
         c.wait_ready(0, timeout=300)
-        self.gateway = TS.start_gateway(c.alpha_http(0))
+        self.gateway = REAL_GATEWAY if REAL else TS.start_gateway(c.alpha_http(0))
         print("%s is up: gateway %s, alpha %s, flags: %s" % (self.arm, self.gateway, c.alpha_http(0), self.flags), flush=True)
         return self
 
     def __exit__(self, *exc):
         L.stop()
+        if REAL:
+            RS.stop(AUTOMATION)
         if self.c:
             self.c.stop()
 
     def go_test(self, extra):
         args = ["go", "test", "-json", "-count=1", "-timeout=120m", ".", "-gateway=%s" % self.gateway,
-                "-schema-base-url=%s" % self.c.alpha_http(0), "-skip-gorillajobs=true", "-local"]
+                "-schema-base-url=%s" % self.c.alpha_http(0), "-skip-gorillajobs=true"]
+        if REAL:
+            args += ["-rewrite-target=%s" % REAL_TARGET, "-firebase-admin-user=%s" % FIREBASE_ADMIN,
+                     "-automation-url=http://localhost:%d" % AUTOMATION_PORT]
+        else:
+            args.append("-local")
         if self.arm == "target":
             # the suite's own direct database calls are addressed to a workspace's partition
             args += ["-partitions", "-jwt-secret=%s" % P.SECRET]
@@ -227,14 +257,28 @@ def frontend(gateway):
     return out
 
 
+def suite_env():
+    """The environment the suite runs in. In a real run it opens its own ngrok tunnel for
+    the webhooks it listens for, with the token graph/.env holds (read here, not shown)."""
+    env = dict(os.environ, GOFLAGS="")
+    if REAL and "NGROK_AUTHTOKEN" not in env:
+        try:
+            for line in open(os.path.join(GRAPH, ".env")):
+                if line.startswith("NGROK_AUTHTOKEN="):
+                    env["NGROK_AUTHTOKEN"] = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            pass
+    return env
+
+
 def run(arm, extra):
     with Stack(arm) as s:
         # a run of part of the suite (-run) is kept apart from the whole one
-        tag = arm + ("-part" if any(a.startswith("-run") for a in extra) else "")
+        tag = arm + ("-real" if REAL else "") + ("-part" if any(a.startswith("-run") for a in extra) else "")
         results, order, elapsed, log = {}, [], {}, open(os.path.join(RUN, "e2e-%s.log" % tag), "w")
         started = time.time()
         proc = subprocess.Popen(s.go_test(extra), cwd=os.path.join(GRAPH, "test"), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, env=dict(os.environ, GOFLAGS=""))
+                                stderr=subprocess.STDOUT, text=True, env=suite_env())
         output = collections.defaultdict(list)
         for line in proc.stdout:
             try:
@@ -257,7 +301,7 @@ def run(arm, extra):
         proc.wait()
         log.close()
         front = {}
-        if tag == arm:
+        if tag == arm and not REAL:
             try:
                 front = frontend(s.gateway)
             except Exception as e:                       # the suite's result stands without it

@@ -5,17 +5,20 @@
                       control plane), made the first time and kept between runs. The proof
                       cluster itself (`rj`) is not opened, so the probes still start from
                       what they expect. The two use the same ports: one at a time.
-  the schema          the one the probes run on, with the catalogue placed and the discovery
-                      queries declared (catalogue.place)
+  the schema          this checkout's graph/.graphql, the schema the branch would deploy. If
+                      the data does not take it, the one the probes run on is kept (the
+                      restored schema with the catalogue placed, catalogue.place).
   the alpha           every flag of the target state, with discovery open and new predicates
                       allowed, as the end-to-end runs have it. The door is off: with it on a
                       new workspace cannot be made yet (no system identity).
   lambda              Jobli's whole bundle of this checkout, its DQL as the caller, making a
-                      partition for a new workspace. Its backend is a sink on this machine
-                      and it has no name server: no notification, email, storage or billing
-                      call leaves the machine, so those features do nothing here.
-  a stand-in gateway  target_state.Gateway on :8790. It reads the Firebase identity token for
-                      its email and does not verify it: one person, their own machine.
+                      partition for a new workspace. It runs as graph/docker-compose.yml runs
+                      the dev lambda: the machine's network, and no backend configured.
+  automation          a copy of the dev automation service that reaches this database (through
+                      the dev gateway, rewritten to /new/graphql), on :8094
+  the gateway         the dev gateway, by X-Rewrite-Target https://jobli.au.ngrok.io/new/graphql
+                      (graph/docker-compose.partition.yml). A stand-in is also up on :8790 for
+                      use with no network: it does not verify the identity token.
 
   python3 web_stack.py up       # until Ctrl-C. What is made while it is up is kept.
   python3 web_stack.py reset    # throws the playground away; the next `up` copies it again
@@ -36,6 +39,7 @@ import catalogue as K
 import probe_cross_workspace as X
 import probe_target_lambda as T
 import proof_real as P
+import real_services as RS
 import spike_lambda as L
 import target_state as TS
 from spikelib import ROOT, Cluster
@@ -44,6 +48,8 @@ NAME = "ux"
 HOME = os.path.join(ROOT, "run", NAME)
 SOURCE = os.path.join(ROOT, "run", "rj")
 FLAGS = T.TARGET + "; partition-new-predicates=true; partition-discovery=open; partition-discovery-ttl=5s"
+AUTOMATION, AUTOMATION_PORT = "jobli-automation-new", 8094
+REWRITE_TARGET = "https://jobli.au.ngrok.io/new/graphql"
 
 
 def copy():
@@ -71,20 +77,32 @@ def main():
         raise SystemExit(__doc__)
     copy()
     original = open(os.path.join(P.OUT, "schema_today.graphql")).read()
-    schema = K.place(dict(X.arms(original))["scope"])
+    fallback = K.place(dict(X.arms(original))["scope"])
+    automation = RS.start_automation(AUTOMATION, AUTOMATION_PORT, REWRITE_TARGET)
+    # the schema names the automation and agent services as the compose network does; this
+    # alpha is on the host
+    schema = open(os.path.join(P.JOBLI, "graph", ".graphql")).read().replace(
+        "http://automation:8080", automation).replace("http://agents:8000", "http://localhost:8000")
     bundle = L.build()
     # the proof cluster's ports: what the copy holds was written for them
     c = Cluster(NAME, 700, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA], fresh=False)
     L.Tap(c.alpha_http(0)).start()
     gateway = TS.start_gateway(c.alpha_http(0))
     try:
-        L.start(bundle, True)
+        L.start(bundle, True, real="http://host.docker.internal:%d" % AUTOMATION_PORT)
         c.start()
         c.wait_ready(0, timeout=900)
-        if P.get_schema(c) != schema:
+        if P.get_schema(c) != P.unmarked(schema):
+            started = time.time()
             r = P.set_schema(c, schema)
             if r.get("errors"):
-                raise SystemExit("the schema was refused: %s" % json.dumps(r["errors"])[:600])
+                print("the data did not take graph/.graphql, the probes' schema is kept: %s" % json.dumps(r["errors"])[:900], flush=True)
+                if P.get_schema(c) != fallback:
+                    r = P.set_schema(c, fallback)
+                    if r.get("errors"):
+                        raise SystemExit("the schema was refused: %s" % json.dumps(r["errors"])[:600])
+            else:
+                print("graph/.graphql loaded in %.0f s" % (time.time() - started), flush=True)
         c.flags = FLAGS
         P.restart(c)
         probe = P.token(sub="nobody", email="")
@@ -101,6 +119,7 @@ def main():
         print("\nstopping")
     finally:
         L.stop()
+        RS.stop(AUTOMATION)
         if c.procs:
             c.stop()
 

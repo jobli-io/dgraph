@@ -166,23 +166,30 @@ def stop():
     subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
 
 
-def start(bundle, as_caller, notify=True):
-    """Runs the bundle in the stock runtime, on the port the proof cluster's alpha calls."""
+def start(bundle, as_caller, notify=True, real=None):
+    """Runs the bundle in the stock runtime, on the port the proof cluster's alpha calls.
+
+    real: run it as graph/docker-compose.yml runs the dev lambda, to be used with the real
+    gateway: the name servers the machine has, no backend given (as there), and the
+    automation service at the address given as real."""
     stop()
     env = {"DGRAPH_URL": "http://host.docker.internal:%d" % TAP_PORT, "NODE_ENV": "development",
            "LAMBDA_DQL_AS_CALLER": "true" if as_caller else "false", "TOKEN_ENCRYPTION_KEY": TOKEN_KEY,
            # with its DQL as the caller, lambda is in the target state: a workspace it makes gets its partition
            "LAMBDA_PARTITIONS": "true" if as_caller else "false"}
-    if notify:
+    if real:
+        env.update(AUTOMATION_SERVICE_URL=real)
+    elif notify:
         env.update(NOTIFY_ENABLED="true", BACKEND_API="http://host.docker.internal:%d" % SINK_PORT, BACKEND_API_KEY="spike")
         # the gateway's own API (OAuth clients of apps) is the same sink: nothing of the gateway is reached
         env.update(GATEWAY_INTERNAL="http://host.docker.internal:%d" % SINK_PORT, GATEWAY_INTERNAL_ADMIN_KEY="spike")
     cmd = ["docker", "run", "-d", "--name", NAME, "-p", "127.0.0.1:%d:8686" % P.LAMBDA_PORT,
-           "--add-host", "host.docker.internal:host-gateway", "--dns", "127.0.0.1",
-           # No name server answers there, which is the point: nothing outside is reached. A
-           # look-up is made to give up after a second, not the resolver's default.
-           "--dns-opt", "timeout:1", "--dns-opt", "attempts:1",
-           "-v", "%s:/app/script/script.js:ro" % bundle,
+           "--add-host", "host.docker.internal:host-gateway"]
+    if not real:
+        # No name server answers there, which is the point: nothing outside is reached. A
+        # look-up is made to give up after a second, not the resolver's default.
+        cmd += ["--dns", "127.0.0.1", "--dns-opt", "timeout:1", "--dns-opt", "attempts:1"]
+    cmd += ["-v", "%s:/app/script/script.js:ro" % bundle,
            "-v", "%s:/app/ecosystem.config.js:ro" % os.path.join(LAMBDA_SRC, "ecosystem.config.js")]
     for k, v in env.items():
         cmd += ["-e", "%s=%s" % (k, v)]
