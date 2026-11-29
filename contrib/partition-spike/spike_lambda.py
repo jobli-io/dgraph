@@ -227,18 +227,26 @@ def stop():
     subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
 
 
-def start(bundle, as_caller, notify=True, real=None):
+def start(bundle, as_caller, notify=True, real=None, network=None, alpha=None, gateway_admin=None):
     """Runs the bundle in the stock runtime, on the port the proof cluster's alpha calls.
 
     real: run it as graph/docker-compose.yml runs the dev lambda, to be used with the real
     gateway: the name servers the machine has, no backend given (as there), and the
-    automation service at the address given as real."""
+    automation service at the address given as real.
+
+    network, alpha: the alpha is a container of that Docker network, at that address. Lambda
+    joins the network and the two call each other by name, with nothing of the host between
+    them (no Front, no Tap). The alpha calls it at http://<NAME>:8686/graphql-worker."""
     stop()
-    Front.start()
-    env = {"DGRAPH_URL": "http://host.docker.internal:%d" % TAP_PORT, "NODE_ENV": "development",
+    if not network:
+        Front.start()
+    env = {"DGRAPH_URL": alpha or "http://host.docker.internal:%d" % TAP_PORT, "NODE_ENV": "development",
            "LAMBDA_DQL_AS_CALLER": "true" if as_caller else "false", "TOKEN_ENCRYPTION_KEY": TOKEN_KEY,
            # with its DQL as the caller, lambda is in the target state: a workspace it makes gets its partition
            "LAMBDA_PARTITIONS": "true" if as_caller else "false"}
+    if gateway_admin:
+        # where lambda registers OAuth clients: a stand-in for the gateway's admin API
+        env.update(GATEWAY_INTERNAL=gateway_admin, GATEWAY_INTERNAL_ADMIN_KEY="spike")
     if real:
         env.update(AUTOMATION_SERVICE_URL=real)
         # Workflow compliance is checked for the clients people use, by a list lambda is given.
@@ -251,6 +259,8 @@ def start(bundle, as_caller, notify=True, real=None):
         env.update(GATEWAY_INTERNAL="http://host.docker.internal:%d" % SINK_PORT, GATEWAY_INTERNAL_ADMIN_KEY="spike")
     cmd = ["docker", "run", "-d", "--name", NAME, "-p", "127.0.0.1:%d:8686" % DOCKER_PORT,
            "--add-host", "host.docker.internal:host-gateway"]
+    if network:
+        cmd += ["--network", network]
     if not real:
         # No name server answers there, which is the point: nothing outside is reached. A
         # look-up is made to give up after a second, not the resolver's default.

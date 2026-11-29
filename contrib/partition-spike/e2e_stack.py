@@ -52,7 +52,7 @@ import probe_target_lambda as T
 import real_services as RS
 import spike_lambda as L
 import target_state as TS
-from spikelib import Cluster
+from spikelib import Cluster, DockerCluster
 
 # --real: the suite as `make test` runs it. The real dev gateway signs the tokens (Firebase
 # for the people, the gateway's OAuth for the clients) and sends each request, by its
@@ -63,9 +63,14 @@ REAL = "--real" in sys.argv
 if REAL:
     sys.argv.remove("--real")
 REAL_GATEWAY = "https://api.dev.jobli.io"
+# In a real run the alpha is a container of the dev stack's network, beside lambda, the
+# automation service and the tunnel's router: nothing of the stack's own crosses between
+# the host and a container (spikelib.DockerCluster says why that matters here).
+NETWORK = "jobli_default"
 REAL_TARGET = "https://jobli.au.ngrok.io/e2e/graphql"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-e2e", 8093
 AGENTS, AGENTS_PORT = "jobli-agents-e2e", 8011
+GATEWAY_ADMIN = "jobli-gateway-admin-e2e"
 # --agents: also an agents service of this stack's own. It takes about 1.3 GB, and Docker
 # Desktop here has 8 GB for everything: with two of them up, the dev alpha was killed for
 # want of memory (29 Nov). The suite's agent scenarios are skipped anyway, so it is off
@@ -118,16 +123,23 @@ class Stack:
             print("today is origin/dev at: %s" % dev_checkout())
         bundle = L.build(os.path.join(self.src, "lambda"), os.path.join(RUN, "lambda-e2e-%s" % self.arm))
         schema = open(os.path.join(self.src, ".graphql")).read()
-        self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA])
-        self.tap = L.Tap(c.alpha_http(0)).start()
         if REAL:
-            agents = RS.start_agents(AGENTS, AGENTS_PORT, REAL_TARGET, GRAPH) if WITH_AGENTS else "http://localhost:%d" % AGENTS_PORT
-            automation = RS.start_automation(AUTOMATION, AUTOMATION_PORT, REAL_TARGET, agents="http://%s:8000" % AGENTS)
-            # the schema names the automation and agent services as the compose network does;
-            # this alpha is on the host (as `make deploy-schema` rewrites them for a deployment)
-            schema = schema.replace("http://automation:8080", automation).replace("http://agents:8000", agents)
-            L.start(bundle, self.as_caller, real="http://host.docker.internal:%d" % AUTOMATION_PORT)
+            self.c = c = DockerCluster("e2", 520, NETWORK, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + [
+                "--graphql", "lambda-url=http://%s:8686/graphql-worker" % L.NAME])
+            self.tap = None
+            if WITH_AGENTS:
+                RS.start_agents(AGENTS, AGENTS_PORT, REAL_TARGET, GRAPH)
+            RS.start_automation(AUTOMATION, AUTOMATION_PORT, REAL_TARGET, agents="http://%s:8000" % AGENTS)
+            # the schema names the automation and agent services as the dev compose project
+            # does; this stack's own are other containers of the same network
+            schema = schema.replace("http://automation:8080", "http://%s:8080" % AUTOMATION).replace(
+                "http://agents:8000", "http://%s:8000" % AGENTS)
+            admin = RS.start_gateway_admin(GATEWAY_ADMIN, NETWORK)
+            L.start(bundle, self.as_caller, real="http://%s:8080" % AUTOMATION, network=NETWORK, alpha=c.alpha_internal(),
+                    gateway_admin=admin)
         else:
+            self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA])
+            self.tap = L.Tap(c.alpha_http(0)).start()
             L.start(bundle, self.as_caller)
         c.start()
         c.wait_ready(0, timeout=300)
@@ -146,8 +158,11 @@ class Stack:
                                for k, cid, name in (("a", "integration-test", "Integration Test"),
                                                     ("b", "plugin-integration-test", "Plugin Integration Test"))))
         c.flags = self.flags
-        P.restart(c)
-        c.wait_ready(0, timeout=300)
+        if REAL:
+            c.restart_alpha()
+        else:
+            P.restart(c)
+            c.wait_ready(0, timeout=300)
         self.gateway = REAL_GATEWAY if REAL else TS.start_gateway(c.alpha_http(0))
         print("%s is up: gateway %s, alpha %s, flags: %s" % (self.arm, self.gateway, c.alpha_http(0), self.flags), flush=True)
         return self
@@ -157,6 +172,7 @@ class Stack:
         if REAL:
             RS.stop(AUTOMATION)
             RS.stop(AGENTS)
+            RS.stop(GATEWAY_ADMIN)
         if self.c:
             self.c.stop()
 
@@ -326,20 +342,21 @@ def run(arm, extra):
                 found = [l.strip() for l in text.splitlines() if "Error:" in l or "Messages:" in l or "rror" in l]
                 why[name] = " | ".join(found[:3])[:400]
         lambda_log = L.logs()
+        calls = s.tap.calls if s.tap else []          # not recorded where lambda calls the alpha directly
         open(os.path.join(RUN, "e2e-%s.lambda.log" % tag), "w").write(lambda_log)
         errors = [l for l in lambda_log.splitlines() if '"severity":"ERROR"' in l or "[ERROR]" in l]
         json.dump({"arm": arm, "args": extra, "took": time.time() - started, "order": order, "results": results, "why": why,
                    "elapsed": elapsed, "frontend": front,
-                   "lambda_errors": len(errors), "lambda_requests": len(s.tap.calls),
-                   "lambda_requests_without_token": sum(1 for x in s.tap.calls if not x["token"])},
+                   "lambda_errors": len(errors), "lambda_requests": len(calls),
+                   "lambda_requests_without_token": sum(1 for x in calls if not x["token"])},
                   open(os.path.join(RUN, "e2e-%s.json" % tag), "w"), indent=1)
-        for x in sorted(s.tap.calls, key=lambda x: -x["ms"])[:int(os.environ.get("E2E_SLOWEST", "0"))]:
+        for x in sorted(calls, key=lambda x: -x["ms"])[:int(os.environ.get("E2E_SLOWEST", "0"))]:
             print("  lambda request, %.0f ms, %s %s: %s" % (x["ms"], x["path"], "as the caller" if x["token"] else "no token",
                                                          " ".join(x["body"].split())[:300]))
         n = collections.Counter(results.values())
         print("\n%s: %d scenarios in %.0f s: %d pass, %d fail, %d skipped; go test exit %s; lambda made %d requests of the alpha "
               "and logged %d errors" % (arm, len(results), time.time() - started, n["pass"], n["fail"], n["skip"],
-                                        proc.returncode, len(s.tap.calls), len(errors)))
+                                        proc.returncode, len(calls), len(errors)))
 
 
 def compare():

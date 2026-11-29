@@ -118,3 +118,17 @@ def start_agents(name, port, rewrite_target, graph_dir):
             time.sleep(1)
     raise SystemExit("the agents service did not answer on %s:\n%s" % (
         url, subprocess.run(["docker", "logs", "--tail", "30", name], capture_output=True, text=True).stderr[-1500:]))
+
+
+def start_gateway_admin(name, network, key="spike"):
+    """A stand-in for the gateway's admin API (gateway_admin_standin.js), as a container of
+    the network, for lambda to register OAuth clients with. Returns its address there."""
+    import os
+    stop(name)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gateway_admin_standin.js")
+    r = subprocess.run(["docker", "run", "-d", "--name", name, "--network", network, "-e", "ADMIN_KEY=%s" % key,
+                        "-v", "%s:/standin.js:ro" % script, "--entrypoint", "node", "dgraph/dgraph-lambda:latest", "/standin.js"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("the gateway admin stand-in did not start: %s" % r.stderr[-400:])
+    return "http://%s:8080" % name
