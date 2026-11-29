@@ -17,7 +17,7 @@
   lambda              Jobli's whole bundle of this checkout, its DQL as the caller, making a
                       partition for a new workspace. It runs as graph/docker-compose.yml runs
                       the dev lambda: the machine's network, and no backend configured. Closed,
-                      it has an ACL identity of its own (svc-lambda, a guardian), made on the
+                      it has an ACL identity of its own (svc-lambda, in the services' group), made on the
                       first run with a password kept beside the data.
   an operator         the root guardian the alpha starts with, `groot`, with Dgraph's default
                       password: this alpha listens on this machine only, and of the tunnel
@@ -59,7 +59,7 @@ NAME = "ux"
 HOME = os.path.join(ROOT, "run", NAME)
 SOURCE = os.path.join(ROOT, "run", "rj")
 CLOSED = not os.environ.get("SPIKE_OPEN")
-FLAGS = (T.TARGET + (T.DOOR if CLOSED else "")
+FLAGS = (T.TARGET + (T.DOOR + T.SERVICES if CLOSED else "")
          + "; partition-new-predicates=true; partition-discovery=open; partition-discovery-ttl=5s")
 SERVICE = "svc-lambda"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-new", 8094
@@ -98,14 +98,24 @@ def kept(name, make):
 
 
 def ensure_service(c, password):
-    """Lambda's ACL identity: a guardian of the root namespace, with the password kept for it."""
-    r = c.admin('query($n: String!) { getUser(name: $n) { name } }', variables={"n": SERVICE}, check=False)
-    if ((r.get("data") or {}).get("getUser") or {}).get("name"):
-        c.admin('mutation($n: String!, $p: String!) { updateUser(input: {filter: {name: {eq: $n}}, '
-                'set: {password: $p, groups: [{name: "guardians"}]}}) { user { name } } }', variables={"n": SERVICE, "p": password})
+    """Lambda's ACL identity: a member of the services' group of the root namespace, and
+    no guardian, with the password kept for it."""
+    group = T.SERVICE_GROUP
+    r = c.admin('query($g: String!) { getGroup(name: $g) { name } }', variables={"g": group}, check=False)
+    if not ((r.get("data") or {}).get("getGroup") or {}).get("name"):
+        c.admin('mutation($g: String!) { addGroup(input: [{name: $g}]) { group { name } } }', variables={"g": group})
+    r = c.admin('query($n: String!) { getUser(name: $n) { name groups { name } } }', variables={"n": SERVICE}, check=False)
+    user = (r.get("data") or {}).get("getUser") or {}
+    if user.get("name"):
+        c.admin('mutation($n: String!, $p: String!, $g: String!) { updateUser(input: {filter: {name: {eq: $n}}, '
+                'set: {password: $p, groups: [{name: $g}]}}) { user { name } } }', variables={"n": SERVICE, "p": password, "g": group})
+        if any(g.get("name") == "guardians" for g in user.get("groups") or []):
+            # it was made a guardian before there was a group for services
+            c.admin('mutation($n: String!) { updateUser(input: {filter: {name: {eq: $n}}, '
+                    'remove: {groups: [{name: "guardians"}]}}) { user { name groups { name } } } }', variables={"n": SERVICE})
     else:
-        c.admin('mutation($n: String!, $p: String!) { addUser(input: [{name: $n, password: $p, groups: [{name: "guardians"}]}]) '
-                "{ user { name } } }", variables={"n": SERVICE, "p": password})
+        c.admin('mutation($n: String!, $p: String!, $g: String!) { addUser(input: [{name: $n, password: $p, groups: [{name: $g}]}]) '
+                "{ user { name } } }", variables={"n": SERVICE, "p": password, "g": group})
 
 
 def main():

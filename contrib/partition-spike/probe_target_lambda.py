@@ -40,6 +40,11 @@ import spike_lambda as L
 TARGET = (P.FULL + P.INLINE + P.TOGETHER + S.MUTATIONS
           + "; subscription-scope-routing=true; subscription-change-narrowing=true")
 DOOR = "; partition-door=true; partition-door-ttl=5s"
+# With ACL on: the group of the root namespace the deployment's own services are in. A
+# member states claims, reads and writes data in every partition and makes a partition,
+# and is refused what an administrator does (probe_identity.py).
+SERVICE_GROUP = "services"
+SERVICES = "; partition-service-group=%s" % SERVICE_GROUP
 ARMS = [("today", P.OFF, None, False), ("as it is", TARGET, 1, False), ("target", TARGET, 1, True)]
 if os.environ.get("SPIKE_DOOR"):
     # SPIKE_DOOR=1 adds the target state with the door on each partition

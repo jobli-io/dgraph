@@ -70,7 +70,8 @@ type Note @auth(query: %s, add: %s) {
 ''' % (MEMBER % "Member", MEMBER % "Note", MEMBER % "Note", R.SECRET, R.HEADER, R.CLAIMS_NS, R.AUDIENCE)
 
 FLAGS = ("partition-namespaces=true; partition-resolver=jwt; partition-dir-ttl=30s; partition-door=true; "
-         "partition-door-ttl=30s; partition-discovery=open; partition-discovery-ttl=2s")
+         "partition-door-ttl=30s; partition-discovery=open; partition-discovery-ttl=2s; "
+         "partition-service-group=services")
 ACL = "X-Dgraph-AccessToken"
 
 
@@ -126,15 +127,17 @@ def seed(ws, people):
     return "{ set {\n%s\n} }" % "\n".join(lines)
 
 
-def system(c, groot, alice_in_acme):
+def system(c, groot, alice_in_acme, acme_id):
     """The deployment's service, as itself: it makes a workspace nobody is in yet."""
     print("\n\nthe service that acts as the system")
-    admin(c, 'mutation { addUser(input: [{name: "svc-system", password: "password12", groups: [{name: "guardians"}]}]) { user { name } } }', groot)
+    # not a guardian: a member of the group the alpha was told its services are in
+    admin(c, 'mutation { addGroup(input: [{name: "services"}]) { group { name } } }', groot)
+    admin(c, 'mutation { addUser(input: [{name: "svc-system", password: "password12", groups: [{name: "services"}]}]) { user { name } } }', groot)
     admin(c, 'mutation { addUser(input: [{name: "carol", password: "password12"}]) { user { name } } }', groot)
     time.sleep(3)
     svc, why = login(c, "svc-system", 0, "password12")
     carol, _ = login(c, "carol", 0, "password12")
-    print("  svc-system, a guardian, logs in to the root namespace: %s" % ("a token" if svc else "REFUSED: %s" % why))
+    print("  svc-system, in the services group, logs in to root:   %s" % ("a token" if svc else "REFUSED: %s" % why))
     r = admin(c, "mutation($n: String) { addNamespace(input: {name: $n}) { namespaceId } }", svc, {"n": "newco"})
     print("  it makes the partition newco:                         %s" % short(r, 60))
     time.sleep(1)
@@ -182,6 +185,33 @@ def system(c, groot, alice_in_acme):
     r = call(c, "/mutate?commitNow=true", '{ set { _:x <Note.text> "by the service, as ann" . } }', "application/rdf",
              dict(R.auth(token("acme", "ann")), **{ACL: svc}))
     print("      ann in acme, a DQL write: %s" % short(r, 60))
+
+    print("\n  what the service is not: an administrator. With its ACL token, and the claims stated for newco:")
+    gq = lambda q, v=None: admin(c, q, svc, v)
+    raw = lambda path, body, ctype: call(c, path, body, ctype, as_system)
+    _, why = login(c, "svc-system", acme_id, "password12")
+    refusals = [
+        ("log in to the partition acme", {"errors": [{"message": why}]} if why else {"data": "A TOKEN"}),
+        ("alter the schema", raw("/alter", "probe_svc_pred: string .", "text/plain")),
+        ("drop the data", raw("/alter", json.dumps({"drop_op": "DATA"}), "application/json")),
+        ("write the GraphQL schema by DQL", raw("/mutate?commitNow=true", '{ set { _:x <dgraph.graphql.schema> "type T { a: String }" . } }', "application/rdf")),
+        ("write an ACL user by DQL", raw("/mutate?commitNow=true", '{ set {\n _:x <dgraph.xid> "mallory" .\n _:x <dgraph.type> "dgraph.type.User" .\n} }', "application/rdf")),
+        ("load a GraphQL schema", gq("mutation($s: String!) { updateGQLSchema(input: { set: { schema: $s } }) { gqlSchema { id } } }", {"s": "type T { a: String }"})),
+        ("add an ACL user", gq('mutation { addUser(input: [{name: "mallory", password: "password12", groups: [{name: "guardians"}]}]) { user { name } } }')),
+        ("delete the namespace newco", gq('mutation { deleteNamespace(input: {name: "newco"}) { namespaceId } }')),
+        ("rename a namespace", gq('mutation($id: Int!) { nameNamespace(input: {namespaceId: $id, name: "theirs"}) { namespaceId } }', {"id": int(acme_id)})),
+        ("export the database", gq('mutation { export(input: {format: "json"}) { response { code } } }')),
+        ("read the cluster's settings", gq("{ config { cacheMb } }")),
+    ]
+    for label, r in refusals:
+        print("      %-32s %s" % (label, short(r, 150).replace("\n", " ")))
+    print("  what it reads of the engine's own records, by DQL in the root namespace (kept from it, so nothing):")
+    for label, q in (("ACL users", "{ q(func: has(dgraph.xid)) { dgraph.xid dgraph.password } }"),
+                     ("the GraphQL schema and its key", "{ q(func: has(dgraph.graphql.schema)) { dgraph.graphql.schema } }"),
+                     ("the registry of namespaces", "{ q(func: has(dgraph.namespace.name)) { dgraph.namespace.name } }")):
+        print("      %-32s %s" % (label, short(call(c, "/query", q, "application/dql", {ACL: svc}), 105)))
+    still = call(c, "/graphql", json.dumps({"query": "{ queryWorkspace { name } aggregateMember { count } }"}), headers=as_system)
+    print("  newco afterwards, read by the service:  %s" % short(still))
 
 
 def door_follows_writes(c):
@@ -295,7 +325,7 @@ def main():
             for name, op in ops:
                 print("    %-18s %s" % (name, short(op(headers))))
 
-        system(c, groot, alice)
+        system(c, groot, alice, ids["acme"])
         door_follows_writes(c)
         peers(c, open(secret).read())
     finally:

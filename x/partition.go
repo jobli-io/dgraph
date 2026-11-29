@@ -84,6 +84,44 @@ func PartitionNewPredicates() bool {
 	return partitionNewPredicates.Load()
 }
 
+var serviceGroup atomic.Value
+
+// SetServiceGroup names the ACL group of the root namespace whose members are the
+// deployment's own services. Empty, the default, means there is no such group and
+// only a guardian of the root namespace can do what a service does.
+//
+// A service acts for the deployment in every tenant: it may state the claims a
+// request is run under, read and write the tenants' data and the root's, and make a
+// partition. It is not an administrator: the schema, dropping data, deleting a
+// namespace, the ACL's own users and groups, backups and the cluster's settings stay
+// with the guardians. Before this group existed a service had to be a guardian to
+// do the first three, and so held all the rest as well.
+func SetServiceGroup(name string) {
+	serviceGroup.Store(strings.TrimSpace(name))
+}
+
+// ServiceGroup returns the name of the services' group, or "" where none is set.
+func ServiceGroup() string {
+	name, _ := serviceGroup.Load().(string)
+	return name
+}
+
+// IsService reports whether groups, held by a user of namespace ns, make that user
+// one of the deployment's services. Only a user of the root namespace can be one: a
+// group of the same name in another namespace is that namespace's own business.
+func IsService(ns uint64, groups []string) bool {
+	name := ServiceGroup()
+	if name == "" || ns != RootNamespace {
+		return false
+	}
+	for _, g := range groups {
+		if g == name {
+			return true
+		}
+	}
+	return false
+}
+
 // IsPartitionNamespace reports whether ns inherits its schema and tablets from
 // the root namespace.
 func IsPartitionNamespace(ns uint64) bool {

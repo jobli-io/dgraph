@@ -59,6 +59,15 @@ const (
 	// along. Under ACL it is guardian-of-the-root-namespace, exactly as it was before
 	// capabilities existed.
 	CapLeaseUIDs
+
+	// CapCreateTenant is the authority to make a namespace, and nothing else about
+	// namespaces: not to delete one, rename one or reset its password.
+	//
+	// Split out from CapClusterAdmin because the caller that needs it day to day is
+	// not an administrator. Where each of a deployment's tenants is a partition, the
+	// service that signs a tenant up makes its partition, and it should be able to do
+	// that without also being able to drop the cluster. A cluster admin holds it too.
+	CapCreateTenant
 )
 
 func (c Capability) String() string {
@@ -71,6 +80,8 @@ func (c Capability) String() string {
 		return "assume-tenant"
 	case CapLeaseUIDs:
 		return "lease-uids"
+	case CapCreateTenant:
+		return "create-tenant"
 	}
 	return "unknown-capability"
 }

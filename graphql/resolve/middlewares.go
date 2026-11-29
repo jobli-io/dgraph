@@ -120,6 +120,27 @@ func resolveGuardianOfTheGalaxyAuth(ctx context.Context, f schema.Field) *Resolv
 	return nil
 }
 
+// resolveCreateTenantAuth returns a Resolved with error if the caller may not make a
+// namespace, otherwise it returns nil. A cluster admin may, and so may one of the
+// deployment's services, which may do nothing else to a namespace.
+func resolveCreateTenantAuth(ctx context.Context, f schema.Field) *Resolved {
+	if err := edgraph.AuthorizeCapability(ctx, edgraph.CapCreateTenant); err != nil {
+		return EmptyResult(f, err)
+	}
+	return nil
+}
+
+// CreateTenantAuthMW4Mutation blocks the resolution of resolverFunc unless the caller
+// may make a namespace.
+func CreateTenantAuthMW4Mutation(resolver MutationResolver) MutationResolver {
+	return MutationResolverFunc(func(ctx context.Context, mutation schema.Mutation) (*Resolved, bool) {
+		if resolved := resolveCreateTenantAuth(ctx, mutation); resolved != nil {
+			return resolved, false
+		}
+		return resolver.Resolve(ctx, mutation)
+	})
+}
+
 // resolveGuardianAuth returns a Resolved with error if the context doesn't contain any Guardian auth,
 // otherwise it returns nil
 func resolveGuardianAuth(ctx context.Context, f schema.Field) *Resolved {

@@ -456,6 +456,14 @@ var (
 		resolve.GuardianOfTheGalaxyAuthMW4Mutation,
 		resolve.LoggingMWMutation,
 	}
+	// createTenantMutMWs are the middlewares for making a namespace: as gogAclMutMWs,
+	// but open to one of the deployment's services as well as to a superadmin.
+	createTenantMutMWs = resolve.MutationMiddlewares{
+		resolve.IpWhitelistingMW4Mutation,
+		resolve.AclOnlyMW4Mutation,
+		resolve.CreateTenantAuthMW4Mutation,
+		resolve.LoggingMWMutation,
+	}
 	// stdAdminQryMWs are the middlewares which should be applied to queries served by admin
 	// server unless some exceptional behaviour is required
 	stdAdminQryMWs = resolve.QueryMiddlewares{
@@ -509,7 +517,7 @@ var (
 		"moveTablet":      gogMutMWs,
 		"assign":          gogMutMWs,
 		"updateGQLSchema": stdAdminMutMWs,
-		"addNamespace":    gogAclMutMWs,
+		"addNamespace":    createTenantMutMWs,
 		"deleteNamespace": gogAclMutMWs,
 		"nameNamespace":   gogAclMutMWs,
 		"resetPassword":   gogAclMutMWs,

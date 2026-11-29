@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -877,6 +878,16 @@ func authorizeMutation(ctx context.Context, gmu *dql.Mutation) error {
 			}
 			return nil
 		}
+		if userData.isService() {
+			// One of the deployment's services writes the data of any tenant, and
+			// nothing the engine keeps for itself.
+			if kept := keptFromService(preds); len(kept) > 0 {
+				return status.Errorf(codes.PermissionDenied,
+					"unauthorized to mutate following predicates: %s: a service writes data, "+
+						"and these are the engine's own", strings.Join(sortedKeys(kept), " "))
+			}
+			return nil
+		}
 		result, err := AuthorizePredicates(ctx, preds, acl.Write)
 		if err != nil {
 			return err
@@ -998,6 +1009,17 @@ func blockedPreds(preds []string) map[string]struct{} {
 	return blocked
 }
 
+// sortedKeys returns the keys of a set in order, for a message that reads the same
+// each time.
+func sortedKeys(set map[string]struct{}) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // With shared instance enabled, we don't allow ACL operations from any of the non-galaxy namespace.
 func shouldAllowAcls(ns uint64) bool {
 	return !x.Config.SharedInstance || ns == x.RootNamespace
@@ -1042,6 +1064,12 @@ func authorizeQuery(ctx context.Context, parsedReq *dql.Result, graphql bool) er
 				return nil, nil, nil
 			}
 			return blockedPreds(preds), nil, nil
+		}
+		if userData.isService() {
+			// One of the deployment's services reads the data of any tenant. What the
+			// engine keeps for itself is left out of what it asked for, as a
+			// predicate without a rule is for any other user.
+			return keptFromService(preds), nil, nil
 		}
 
 		result, err := AuthorizePredicates(ctx, preds, acl.Read)

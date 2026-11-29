@@ -558,8 +558,9 @@ func (t *jwtTenantResolver) namesNoTenant(ws string) bool {
 const statedFor = 2 * time.Minute
 
 // mayStateClaims returns the ACL user of the request if it is one who may state claims
-// in place of a signed token: a guardian of the root namespace, by Dgraph's own access
-// token. It is asked of the request itself, each time: nothing about it is remembered.
+// in place of a signed token: one of the deployment's services (x.SetServiceGroup) or a
+// guardian of the root namespace, by Dgraph's own access token. It is asked of the
+// request itself, each time: nothing about it is remembered.
 func mayStateClaims(ctx context.Context) (string, bool) {
 	if !x.WorkerConfig.AclEnabled {
 		return "", false
@@ -571,7 +572,7 @@ func mayStateClaims(ctx context.Context) (string, bool) {
 	if ns, ok := p.Claims["namespace"].(float64); !ok || uint64(ns) != x.RootNamespace {
 		return "", false
 	}
-	if !x.IsSuperAdmin(p.Groups) {
+	if !x.IsSuperAdmin(p.Groups) && !x.IsService(x.RootNamespace, p.Groups) {
 		return "", false
 	}
 	return p.Subject, true
@@ -588,8 +589,8 @@ func mayStateClaims(ctx context.Context) (string, bool) {
 func (t *jwtTenantResolver) resolveStated(ctx context.Context, token string, now time.Time) (context.Context, error) {
 	who, ok := mayStateClaims(ctx)
 	if !ok {
-		return ctx, errors.New("auth token rejected: the token is unsigned. Only a service that is a guardian of the " +
-			"root namespace, by its ACL access token, may state claims")
+		return ctx, errors.New("auth token rejected: the token is unsigned. Only one of the deployment's services or a " +
+			"guardian of the root namespace, by its ACL access token, may state claims")
 	}
 	meta := rootAuthMeta()
 	if meta == nil {

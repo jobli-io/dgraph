@@ -8,6 +8,7 @@ package edgraph
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/golang/glog"
 	"github.com/pkg/errors"
@@ -54,6 +55,14 @@ func (predicateACL) AuthorizeCapability(ctx context.Context, c Capability) error
 		// monitoring-visible change with a blast radius of its own. Separate
 		// decision, separate change.
 		return authorizeGuardians(ctx)
+	case CapCreateTenant:
+		// A cluster admin, or one of the deployment's services (x.SetServiceGroup).
+		// The cluster admin's error is the one returned: it names the routes there are.
+		err := authorizeClusterAdmin(ctx)
+		if err == nil || serviceCaller(ctx) {
+			return nil
+		}
+		return err
 	}
 	// Fail closed. A capability with no case here is a wiring bug, and reading an
 	// unhandled capability as "granted" would make every future addition
@@ -157,6 +166,46 @@ func (breakGlassSource) Grants(ctx context.Context, _ *x.Principal, c Capability
 		return false
 	}
 	return hasPoormansAuth(ctx) == nil
+}
+
+// serviceCaller reports whether the request comes from one of the deployment's
+// services: an ACL user of the root namespace in the services' group, by Dgraph's own
+// access token. There is no such caller where ACL is off or no group is named.
+func serviceCaller(ctx context.Context) bool {
+	if !x.WorkerConfig.AclEnabled || x.ServiceGroup() == "" {
+		return false
+	}
+	ud, err := extractUserAndGroups(ctx)
+	return err == nil && ud.isService()
+}
+
+// isService reports whether the user is one of the deployment's services and not a
+// guardian, who is asked nothing further anyway.
+func (ud *userData) isService() bool {
+	return ud != nil && x.IsService(ud.namespace, ud.groupIds)
+}
+
+// serviceMayTouch says whether a service may read or write pred. It may touch the
+// data, which is every predicate a schema defines, and the type of a record. What the
+// engine keeps for itself is not data: the ACL's users, groups and passwords, the
+// GraphQL schema with the key that verifies the tenants' tokens, the registry of
+// namespaces. Those are an administrator's.
+//
+// pred is as the request names it: the namespace is not on it yet.
+func serviceMayTouch(pred string) bool {
+	name := strings.ToLower(pred)
+	return !strings.HasPrefix(name, "dgraph.") || name == "dgraph.type"
+}
+
+// keptFromService returns the predicates among preds that a service may not touch.
+func keptFromService(preds []string) map[string]struct{} {
+	kept := make(map[string]struct{})
+	for _, pred := range preds {
+		if !serviceMayTouch(pred) {
+			kept[pred] = struct{}{}
+		}
+	}
+	return kept
 }
 
 // authSuperAdmin authorizes a caller in the guardians group of the root namespace.

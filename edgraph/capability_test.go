@@ -53,6 +53,11 @@ var capabilitySites = map[string]Capability{
 	"edgraph/namespace.go:ListNamespaces":  CapClusterAdmin,
 
 	"graphql/resolve/middlewares.go:resolveGuardianOfTheGalaxyAuth": CapClusterAdmin,
+	// Making a namespace, from the admin API. Not CapClusterAdmin: where each tenant
+	// is a partition, the service that signs a tenant up makes its partition, and it
+	// has no business deleting one or dropping the cluster. The gRPC CreateNamespace
+	// above stays an administrator's.
+	"graphql/resolve/middlewares.go:resolveCreateTenantAuth": CapCreateTenant,
 	// Leasing UIDs. Not administration: `dgraph live` does it on every run, which is
 	// why it is not CapClusterAdmin.
 	"edgraph/zero.go:AllocateIDs": CapLeaseUIDs,
@@ -190,6 +195,7 @@ var capabilityNames = map[string]Capability{
 	"CapTenantAdmin":  CapTenantAdmin,
 	"CapAssumeTenant": CapAssumeTenant,
 	"CapLeaseUIDs":    CapLeaseUIDs,
+	"CapCreateTenant": CapCreateTenant,
 }
 
 func TestEveryCapabilitySiteIsDeclared(t *testing.T) {

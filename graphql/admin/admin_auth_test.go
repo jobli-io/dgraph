@@ -47,6 +47,9 @@ func TestAdminMutationMiddlewareConfig(t *testing.T) {
 		superAdminAuth bool
 		// guardianAuth: must include GuardianAuthMW4Mutation
 		guardianAuth bool
+		// createTenantAuth: must include CreateTenantAuthMW4Mutation, which lets in a
+		// superadmin or one of the deployment's services and nobody else
+		createTenantAuth bool
 		// aclOnly: must include AclOnlyMW4Mutation
 		aclOnly bool
 	}
@@ -68,7 +71,7 @@ func TestAdminMutationMiddlewareConfig(t *testing.T) {
 		"assign":     {desc: "UID/timestamp assignment", ipWhitelist: true, superAdminAuth: true},
 
 		// Superadmin + ACL — namespace lifecycle mutations.
-		"addNamespace":    {desc: "namespace creation", ipWhitelist: true, superAdminAuth: true, aclOnly: true},
+		"addNamespace":    {desc: "namespace creation", ipWhitelist: true, createTenantAuth: true, aclOnly: true},
 		"deleteNamespace": {desc: "namespace deletion", ipWhitelist: true, superAdminAuth: true, aclOnly: true},
 		"resetPassword":   {desc: "password reset", ipWhitelist: true, superAdminAuth: true, aclOnly: true},
 
@@ -101,6 +104,12 @@ func TestAdminMutationMiddlewareConfig(t *testing.T) {
 			if req.superAdminAuth {
 				assert.Truef(t, containsMW(mws, resolve.GuardianOfTheGalaxyAuthMW4Mutation),
 					"mutation %q (%s) must include GuardianOfTheGalaxyAuthMW4Mutation", mutation, req.desc)
+			}
+			if req.createTenantAuth {
+				assert.Truef(t, containsMW(mws, resolve.CreateTenantAuthMW4Mutation),
+					"mutation %q (%s) must include CreateTenantAuthMW4Mutation", mutation, req.desc)
+				assert.Falsef(t, containsMW(mws, resolve.GuardianOfTheGalaxyAuthMW4Mutation),
+					"mutation %q (%s) is open to a service: a superadmin-only check beside it would shut the service out", mutation, req.desc)
 			}
 			if req.guardianAuth {
 				assert.Truef(t, containsMW(mws, resolve.GuardianAuthMW4Mutation),

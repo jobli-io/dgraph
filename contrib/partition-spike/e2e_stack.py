@@ -95,7 +95,7 @@ ARMS = {
     # credential, and the door on every partition. End users come in by the gateway's token,
     # lambda under an ACL identity of its own (it states the system client's claims where it
     # used to sign them), and the suite's direct database calls as a named operator.
-    "closed": (GRAPH, T.TARGET + T.DOOR + "; partition-new-predicates=true; partition-discovery=true; partition-discovery-ttl=5s", True),
+    "closed": (GRAPH, T.TARGET + T.DOOR + T.SERVICES + "; partition-new-predicates=true; partition-discovery=true; partition-discovery-ttl=5s", True),
 }
 CLOSED_SECURITY = "whitelist=0.0.0.0/0; anonymous=none"
 
@@ -163,13 +163,15 @@ class Stack:
             L.start(bundle, self.as_caller)
         if self.closed:
             # nothing is answered without a credential: log in as the root guardian the alpha
-            # starts with, and make the two users the run needs, both guardians
+            # starts with, and make the two users the run needs: lambda's, in the services'
+            # group and no guardian, and the operator the suite does its own DQL as, a guardian
             c.start(wait=False)
             c.wait_healthy(0)
             c.login_acl()
-            for user, password in (self.identity, self.operator):
-                c.admin('mutation($u: String!, $p: String!) { addUser(input: [{name: $u, password: $p, groups: [{name: "guardians"}]}]) '
-                        "{ user { name } } }", variables={"u": user, "p": password})
+            c.admin('mutation($g: String!) { addGroup(input: [{name: $g}]) { group { name } } }', variables={"g": T.SERVICE_GROUP})
+            for (user, password), group in ((self.identity, T.SERVICE_GROUP), (self.operator, "guardians")):
+                c.admin('mutation($u: String!, $p: String!, $g: String!) { addUser(input: [{name: $u, password: $p, groups: [{name: $g}]}]) '
+                        "{ user { name } } }", variables={"u": user, "p": password, "g": group})
             c.wait_ready(0, timeout=300)
         else:
             c.start()

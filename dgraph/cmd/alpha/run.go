@@ -329,6 +329,11 @@ they form a Raft group and provide synchronous replication.
 		Flag("partition-new-predicates", "SPIKE: with partition-namespaces, a mutation in a partition "+
 			"that names a predicate the template does not have defines it in the template, as a mutation "+
 			"defines a new predicate in a namespace of its own. Without it such a mutation is refused.").
+		Flag("partition-service-group", "SPIKE: with --acl, the group of the root namespace whose members "+
+			"are the deployment's own services. A member may state the claims a request runs under, read and "+
+			"write data in every namespace, and make a namespace. It may not alter a schema, drop data, delete "+
+			"a namespace or manage ACL users, which stay with the guardians. Unset: only a guardian of the "+
+			"root namespace can act as a service.").
 		Flag("partition-mutation-grants", "SPIKE: with partition-fast-path, simplify the rules a "+
 			"mutation asks as a query's are. Without it mutations run the rules as written.").
 		String())
@@ -884,6 +889,13 @@ func run() {
 	}
 	if featureFlagsConf.GetBool("partition-namespaces") {
 		x.SetPartitionNamespaces(true)
+		if group := featureFlagsConf.GetString("partition-service-group"); group != "" {
+			if group == x.SuperAdminId {
+				glog.Fatalf("partition-service-group cannot be %q: the services' group is the one that is not the guardians", group)
+			}
+			x.SetServiceGroup(group)
+			glog.Infof("SPIKE: members of the root namespace's group %q act as the deployment's services", group)
+		}
 		if featureFlagsConf.GetBool("partition-new-predicates") {
 			x.SetPartitionNewPredicates(true)
 			glog.Infof("SPIKE: a predicate first named by a mutation in a partition is defined in the template")
