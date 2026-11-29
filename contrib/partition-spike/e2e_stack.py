@@ -42,6 +42,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# beside the playground (web_stack.py, slot 0), not in place of it
+os.environ.setdefault("SPIKE_SLOT", "1")
+
 import proof_real as P
 import probe_target_lambda as T
 import spike_lambda as L

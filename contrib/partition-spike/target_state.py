@@ -48,7 +48,7 @@ import probe_subscriptions as S
 import probe_target_lambda as T
 import spike_lambda as L
 
-GATEWAY_PORT = 8790
+GATEWAY_PORT = 8790 + 10 * P.SLOT
 SESSIONS = {}                 # opaque key -> {"sub", "email", "azp"}
 REFRESH = {}                  # refresh token -> the same
 

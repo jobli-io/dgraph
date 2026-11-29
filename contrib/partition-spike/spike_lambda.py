@@ -30,8 +30,8 @@ import proof_real as P
 LAMBDA_SRC = os.path.join(P.JOBLI, "graph", "lambda")
 WORK = os.path.join(P.ROOT, "run", "lambda-full")
 IMAGE = "dgraph/dgraph-lambda:latest"
-NAME = "spike-lambda"
-TAP_PORT, SINK_PORT = 8788, 8789
+NAME = "spike-lambda" + ("-%d" % P.SLOT if P.SLOT else "")
+TAP_PORT, SINK_PORT = 8788 + 10 * P.SLOT, 8789 + 10 * P.SLOT
 # the value graph/docker-compose.yml gives the dev lambda
 TOKEN_KEY = "0123456789abcdef" * 4
 

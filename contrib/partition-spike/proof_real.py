@@ -82,7 +82,11 @@ ALPHA_ARGS = ["--cache", "size-mb=1024"]
 # Jobli's schema has @lambda fields and validation expressions that call a lambda,
 # and the alpha tries those out when it loads the schema. A stub answers them. None
 # of the queries below reaches a lambda field.
-LAMBDA_PORT = 8786
+# SPIKE_SLOT moves the ports and names a stack shares with another (lambda, its tap and sink,
+# the stand-in gateway) by ten each, so two stacks can be up at once: the playground in
+# slot 0, the end-to-end stack in slot 1.
+SLOT = int(os.environ.get("SPIKE_SLOT", "0"))
+LAMBDA_PORT = 8786 + 10 * SLOT
 LAMBDA = "lambda-url=http://localhost:%d/graphql-worker" % LAMBDA_PORT
 
 RUNS, WARMUP, BUDGET_S = 30, 5, 90
