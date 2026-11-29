@@ -379,6 +379,7 @@ def privileges(gateway):
     if admin_binding and which != "bind":
         d, err = ask(mk, "mutation($id: [ID!], $b: ID!) { updateUser(input: { filter: { id: $id }, set: { hasIAMBinding: [{ id: $b }] } }) { numUids } }",
                      {"id": [users[member]], "b": admin_binding["id"]})
+        # refused since 30 Nov: the field is in no add or update input (graph/.graphql)
         out["... adds the owner's admin binding to their own user record (updateUser)"] = err or json.dumps(d)
         time.sleep(6)
         out["... their standing after that"] = standing(gateway_token(gateway, member))
