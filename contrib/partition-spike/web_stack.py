@@ -9,11 +9,20 @@
                       the data does not take it, the one the probes run on is kept (the
                       restored schema with the catalogue placed, catalogue.place).
   the alpha           every flag of the target state, with discovery open and new predicates
-                      allowed, as the end-to-end runs have it. The door is off: with it on a
-                      new workspace cannot be made yet (no system identity).
+                      allowed, as the end-to-end runs have it. And closed: ACL on, no request
+                      taken without a credential (--security anonymous=none), and the door on
+                      every partition. A person comes in by the gateway's token and only into
+                      a workspace they hold something in. SPIKE_OPEN=1 runs it as it was
+                      before: no ACL, no door, any request taken.
   lambda              Jobli's whole bundle of this checkout, its DQL as the caller, making a
                       partition for a new workspace. It runs as graph/docker-compose.yml runs
-                      the dev lambda: the machine's network, and no backend configured.
+                      the dev lambda: the machine's network, and no backend configured. Closed,
+                      it has an ACL identity of its own (svc-lambda, a guardian), made on the
+                      first run with a password kept beside the data.
+  an operator         the root guardian the alpha starts with, `groot`, with Dgraph's default
+                      password: this alpha listens on this machine only, and of the tunnel
+                      only /new/graphql leads to it, where nobody logs in. To look inside a
+                      workspace, log in to its namespace (spike log 12.11).
   automation, agents  copies of the dev automation and agents services that reach this database
                       (through the dev gateway, rewritten to /new/graphql), on :8094 and :8010.
                       The agents service only with SPIKE_AGENTS=1: it is heavy (see WITH_AGENTS).
@@ -31,6 +40,7 @@ With it up, in another terminal (the web app's .env.local is not touched):
 """
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -48,7 +58,10 @@ from spikelib import ROOT, Cluster
 NAME = "ux"
 HOME = os.path.join(ROOT, "run", NAME)
 SOURCE = os.path.join(ROOT, "run", "rj")
-FLAGS = T.TARGET + "; partition-new-predicates=true; partition-discovery=open; partition-discovery-ttl=5s"
+CLOSED = not os.environ.get("SPIKE_OPEN")
+FLAGS = (T.TARGET + (T.DOOR if CLOSED else "")
+         + "; partition-new-predicates=true; partition-discovery=open; partition-discovery-ttl=5s")
+SERVICE = "svc-lambda"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-new", 8094
 AGENTS, AGENTS_PORT = "jobli-agents-new", 8010
 # SPIKE_AGENTS=1: also an agents service for this database. It takes about 1.3 GB of the 8 GB
@@ -74,6 +87,27 @@ def copy():
     print("the playground is a new copy of the proof cluster")
 
 
+def kept(name, make):
+    """A value made once and kept beside the playground's data (a secret, a password)."""
+    path = os.path.join(HOME, name)
+    if not os.path.exists(path):
+        with open(path, "w") as f:
+            f.write(make())
+        os.chmod(path, 0o600)
+    return path, open(path).read().strip()
+
+
+def ensure_service(c, password):
+    """Lambda's ACL identity: a guardian of the root namespace, with the password kept for it."""
+    r = c.admin('query($n: String!) { getUser(name: $n) { name } }', variables={"n": SERVICE}, check=False)
+    if ((r.get("data") or {}).get("getUser") or {}).get("name"):
+        c.admin('mutation($n: String!, $p: String!) { updateUser(input: {filter: {name: {eq: $n}}, '
+                'set: {password: $p, groups: [{name: "guardians"}]}}) { user { name } } }', variables={"n": SERVICE, "p": password})
+    else:
+        c.admin('mutation($n: String!, $p: String!) { addUser(input: [{name: $n, password: $p, groups: [{name: "guardians"}]}]) '
+                "{ user { name } } }", variables={"n": SERVICE, "p": password})
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "up"
     if mode == "reset":
@@ -93,12 +127,26 @@ def main():
         "http://automation:8080", automation).replace("http://agents:8000", agents)
     bundle = L.build()
     # the proof cluster's ports: what the copy holds was written for them
-    c = Cluster(NAME, 700, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA], fresh=False)
+    args, identity = P.ALPHA_ARGS + ["--graphql", P.LAMBDA], None
+    if CLOSED:
+        secret, _ = kept("acl-secret", lambda: secrets.token_hex(16))
+        identity = (SERVICE, kept("acl-%s" % SERVICE, lambda: secrets.token_hex(12))[1])
+        args += ["--acl", "secret-file=%s" % secret]
+    c = Cluster(NAME, 700, flags=P.OFF, extra_alpha_args=args, fresh=False)
+    if CLOSED:
+        c.security = "whitelist=127.0.0.1; anonymous=none"
     L.Tap(c.alpha_http(0)).start()
     gateway = TS.start_gateway(c.alpha_http(0))
     try:
-        L.start(bundle, True, real="http://host.docker.internal:%d" % AUTOMATION_PORT)
-        c.start()
+        L.start(bundle, True, real="http://host.docker.internal:%d" % AUTOMATION_PORT, identity=identity)
+        if CLOSED:
+            # nothing is answered without a credential: log in as the root guardian first
+            c.start(wait=False)
+            c.wait_healthy(0, timeout=900)
+            c.login_acl(timeout=300)
+            ensure_service(c, identity[1])
+        else:
+            c.start()
         c.wait_ready(0, timeout=900)
         if P.get_schema(c) != P.unmarked(schema):
             started = time.time()
@@ -112,12 +160,14 @@ def main():
             else:
                 print("graph/.graphql loaded in %.0f s" % (time.time() - started), flush=True)
         c.flags = FLAGS
-        P.restart(c)
-        probe = P.token(sub="nobody", email="")
-        end = time.time() + 180
-        while time.time() < end and "data" not in P.gql(c, probe, "{ __typename }", {}):
-            time.sleep(0.5)
-        print("the playground is up: alpha %s, lambda on %d, stand-in gateway %s\nflags: %s" % (
+        # the alpha again with its flags, and the arguments it was started with (P.restart
+        # would put the proof cluster's in their place)
+        c.stop_alpha(0)
+        c.start_alpha(0)
+        c.wait_healthy(0, timeout=900)
+        c.wait_ready(0, timeout=900)
+        print("the playground is up, %s: alpha %s, lambda on %d, stand-in gateway %s\nflags: %s" % (
+            "closed (ACL on, no request without a credential, the door on)" if CLOSED else "open",
             c.alpha_http(0), P.LAMBDA_PORT, gateway, FLAGS))
         print("\nthe web app, in another terminal:\n  cd %s && GRAPHQL_API=%s/graphql TOKEN_API=%s/oauth/token npm run dev\n"
               "\nCtrl-C here stops it. What was made is kept for the next time." % (P.APP, gateway, gateway), flush=True)
