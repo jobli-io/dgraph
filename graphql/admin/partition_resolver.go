@@ -71,6 +71,12 @@ type tokenEntry struct {
 	refused bool
 	// discovery: the token names no tenant.
 	discovery bool
+	// doorEpoch: where the door was asked, the partition's count of writes to what the
+	// rules read (resolve.GrantsEpoch) when it answered. The answer stands for that
+	// count only: a person just added is let in on their next request, and one just
+	// removed is turned away on theirs, without waiting for the answer to run out.
+	doorEpoch uint64
+	doorAsked bool
 }
 
 // door is the membership check made before a request enters a partition.
@@ -436,7 +442,7 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	t.mu.RLock()
 	cached, ok := t.tokens[token]
 	t.mu.RUnlock()
-	if ok && now.Before(cached.until) {
+	if ok && now.Before(cached.until) && (!cached.doorAsked || cached.doorEpoch == resolve.GrantsEpoch(cached.ns)) {
 		if cached.refused {
 			return ctx, refusal("named by the token")
 		}
@@ -484,7 +490,11 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	// The door: a partition is entered only by a caller who holds something in
 	// it. What the partition says is believed for the door's ttl at most.
 	refused := false
+	doorAsked, doorEpoch := false, uint64(0)
 	if door.on && ns != x.RootNamespace {
+		// read before asking: a write that lands while the question is out makes the
+		// answer one of an older count, and it is asked again
+		doorAsked, doorEpoch = true, resolve.GrantsEpoch(ns)
 		answer, err, _ := door.asking.Do(token, func() (interface{}, error) {
 			return holdsAnything(ns, meta.GetHeader(), token, tenantPrincipal(claims))
 		})
@@ -506,7 +516,8 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		t.tokens = make(map[string]tokenEntry)
 	}
 	if until.After(now) {
-		t.tokens[token] = tokenEntry{ns: ns, until: until, refused: refused, discovery: discovery}
+		t.tokens[token] = tokenEntry{ns: ns, until: until, refused: refused, discovery: discovery,
+			doorEpoch: doorEpoch, doorAsked: doorAsked}
 	}
 	t.mu.Unlock()
 

@@ -250,6 +250,12 @@ type callerGrants struct {
 
 // grantsEpoch returns the count of the writes in ns that could have changed what its
 // rules say about a caller.
+// GrantsEpoch is the count, for a partition, of the mutations that wrote something the
+// schema's rules read. Anything remembered about what a caller holds there was true of
+// the count it was learned under: the door of a partition (graphql/admin) keeps its
+// answers by it, as the grants are kept here.
+func GrantsEpoch(ns uint64) uint64 { return grantsEpoch(ns) }
+
 func grantsEpoch(ns uint64) uint64 {
 	if v, ok := grantsConf.epochs.Load(ns); ok {
 		return v.(*atomic.Uint64).Load()
@@ -265,7 +271,9 @@ func grantsEpoch(ns uint64) uint64 {
 // A write that does not come through a GraphQL mutation (hand-written DQL) is not
 // seen here: what it changes counts after the ttl.
 func forgetGrantsAfter(ctx context.Context, sch schema.Schema, change *Change) {
-	if grantsConf.ttl <= 0 || sch == nil {
+	// Counted whether or not grants are kept here: the door of a partition keeps its
+	// answers by the same count (GrantsEpoch), and can be on where the fast path is off.
+	if sch == nil {
 		return
 	}
 	ns, err := x.ExtractNamespace(ctx)

@@ -70,7 +70,7 @@ type Note @auth(query: %s, add: %s) {
 ''' % (MEMBER % "Member", MEMBER % "Note", MEMBER % "Note", R.SECRET, R.HEADER, R.CLAIMS_NS, R.AUDIENCE)
 
 FLAGS = ("partition-namespaces=true; partition-resolver=jwt; partition-dir-ttl=30s; partition-door=true; "
-         "partition-door-ttl=2s; partition-discovery=open; partition-discovery-ttl=2s")
+         "partition-door-ttl=30s; partition-discovery=open; partition-discovery-ttl=2s")
 ACL = "X-Dgraph-AccessToken"
 
 
@@ -184,6 +184,28 @@ def system(c, groot, alice_in_acme):
     print("      ann in acme, a DQL write: %s" % short(r, 60))
 
 
+def door_follows_writes(c):
+    """An answer of the door is kept for a while (here 30 seconds, to show it is not the
+    clock that ends it). A write that changes what the rules read ends it at once."""
+    print("\n\nthe door after a change of who is in (its answers are kept for 30 seconds here)")
+    Q = json.dumps({"query": "{ queryWorkspace { name } }"})
+    hal = R.auth(token("acme", "hal"))
+    ann = R.auth(token("acme", "ann"))
+    print("  hal, not in acme, asks:                      %s" % short(call(c, "/graphql", Q, headers=hal), 70))
+    r = call(c, "/graphql", json.dumps({"query": 'mutation { addMember(input: [{userId: "id-hal", email: "hal@example.test", '
+                                                 'status: "ACTIVE", role: "reader", inWorkspace: {name: "acme"}}]) { member { id } } }'}), headers=ann)
+    added = (((r.get("data") or {}).get("addMember") or {}).get("member") or [{}])[0].get("id")
+    print("  ann adds hal to acme:                        %s" % short(r, 50))
+    t = time.perf_counter()
+    r = call(c, "/graphql", Q, headers=hal)
+    print("  hal asks again, %3.0f ms after:               %s" % ((time.perf_counter() - t) * 1000, short(r, 70)))
+    r = call(c, "/graphql", json.dumps({"query": "mutation($id: [ID!]) { deleteMember(filter: {id: $id}) { numUids } }",
+                                        "variables": {"id": [added]}}), headers=ann)
+    print("  ann removes hal:                             %s" % short(r, 50))
+    print("  hal asks again at once:                      %s" % short(call(c, "/graphql", Q, headers=hal), 70))
+    print("  ann, throughout:                             %s" % short(call(c, "/graphql", Q, headers=ann), 70))
+
+
 def main():
     secret, audit = os.path.join(ROOT, "run", "id-secret"), os.path.join(ROOT, "run", "id-audit")
     open(secret, "w").write("0123456789abcdef0123456789abcdef")
@@ -252,6 +274,7 @@ def main():
                 print("    %-18s %s" % (name, short(op(headers))))
 
         system(c, groot, alice)
+        door_follows_writes(c)
     finally:
         c.stop()
     print("\nthe audit log, by caller:")
