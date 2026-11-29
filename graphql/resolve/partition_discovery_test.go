@@ -26,10 +26,10 @@ type Member {
 	email: String! @search(by: [hash]) @foundBy(claim: "email")
 }
 type App @scope(plane: control) { slug: String! @id }
-type MyWorkspace @remote { name: String! members: [MyMember] }
-type MyMember @remote { id: ID! email: String }
+type DiscoveredWorkspace @remote { name: String! members: [DiscoveredMember] }
+type DiscoveredMember @remote { id: ID! email: String }
 type Query {
-	myWorkspaces: [MyWorkspace] @discovery(query: "query ($email: String!) { queryWorkspace @cascade { name members(filter: { email: { eq: $email } }) { id email } } }")
+	discoverWorkspaces: [DiscoveredWorkspace] @discovery(query: "query ($email: String!) { queryWorkspace @cascade { name members(filter: { email: { eq: $email } }) { id email } } }")
 }
 `
 
@@ -91,7 +91,7 @@ func TestOnlyAReadOfATenantsRecordsIsRunAcrossTenants(t *testing.T) {
 }
 
 func TestADeclaredAnswerIsCutToWhatTheCallerSelected(t *testing.T) {
-	q := discoveryQueries(t, `{ mine: myWorkspaces { __typename who: members { email } name } }`)[0]
+	q := discoveryQueries(t, `{ mine: discoverWorkspaces { __typename who: members { email } name } }`)[0]
 	require.Equal(t, schema.DeclaredDiscoveryQuery, q.QueryType())
 	require.False(t, discovering(t.Context(), q), "a declared query is not run the open way")
 	require.NoError(t, undeclaredDiscovery(t.Context(), q))
@@ -100,9 +100,9 @@ func TestADeclaredAnswerIsCutToWhatTheCallerSelected(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`[
 		{"name":"acme","members":[{"id":"0x1","email":"a@x.test"}],"extra":"not declared"},
 		{"name":"globex","members":[]}]`), &rows))
-	got, err := json.Marshal(takeSelected(rows, q.SelectionSet(), "MyWorkspace"))
+	got, err := json.Marshal(takeSelected(rows, q.SelectionSet(), "DiscoveredWorkspace"))
 	require.NoError(t, err)
 	// the caller's fields, under the caller's names, in the caller's order; nothing else
-	require.Equal(t, `[{"__typename":"MyWorkspace","who":[{"email":"a@x.test"}],"name":"acme"},`+
-		`{"__typename":"MyWorkspace","who":[],"name":"globex"}]`, string(got))
+	require.Equal(t, `[{"__typename":"DiscoveredWorkspace","who":[{"email":"a@x.test"}],"name":"acme"},`+
+		`{"__typename":"DiscoveredWorkspace","who":[],"name":"globex"}]`, string(got))
 }

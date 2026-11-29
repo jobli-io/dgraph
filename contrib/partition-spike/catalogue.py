@@ -298,60 +298,60 @@ def mark_discovery(schema):
 # the web app reads today, so its documents change only at their root.
 DISCOVERY_TYPES = '''"""
 A workspace as a person sees it before entering it: who owns it, and the person's own
-standing and roles in it. Answer of the discovery query myWorkspaces.
+standing and roles in it. Answer of the discovery query discoverWorkspaces.
 """
-type MyWorkspace @remote {
+type DiscoveredWorkspace @remote {
     id: ID!
     name: String!
     displayName: String
     deleted: Boolean
-    hasPhoto: MyWorkspacePhoto
-    ownedBy: MyWorkspacePerson
-    hasUser: [MyWorkspaceUser]
+    hasPhoto: DiscoveredWorkspacePhoto
+    ownedBy: DiscoveredWorkspacePerson
+    hasUser: [DiscoveredWorkspaceUser]
 }
 
-type MyWorkspacePhoto @remote {
+type DiscoveredWorkspacePhoto @remote {
     id: ID!
     image: String
     imageSmall: String
 }
 
-type MyWorkspacePerson @remote {
+type DiscoveredWorkspacePerson @remote {
     id: ID!
     email: String
     displayName: String
 }
 
-type MyWorkspaceUser @remote {
+type DiscoveredWorkspaceUser @remote {
     id: ID!
     email: String
     status: UserStatus
-    hasIAMBinding: [MyWorkspaceBinding]
+    hasIAMBinding: [DiscoveredWorkspaceBinding]
 }
 
-type MyWorkspaceBinding @remote {
-    forRole: [MyWorkspaceRole]
+type DiscoveredWorkspaceBinding @remote {
+    forRole: [DiscoveredWorkspaceRole]
 }
 
-type MyWorkspaceRole @remote {
+type DiscoveredWorkspaceRole @remote {
     id: ID!
     name: String
 }
 
 """
 An invitation as the person invited sees it, with the workspace it is from. Answer of
-the discovery query myInvitations.
+the discovery query discoverInvitations.
 """
-type MyInvitation @remote {
+type DiscoveredInvitation @remote {
     id: ID!
     status: UserInvitationStatus
     deleted: Boolean
     expiry: DateTime
     message: String
-    forUser: MyInvitedUser
+    forUser: DiscoveredInvitedUser
 }
 
-type MyInvitedUser @remote {
+type DiscoveredInvitedUser @remote {
     id: ID!
     email: String
     firstName: String
@@ -359,18 +359,18 @@ type MyInvitedUser @remote {
     displayName: String
     userId: String
     status: UserStatus
-    inWorkspace: MyInvitingWorkspace
+    inWorkspace: DiscoveredInvitingWorkspace
 }
 
-type MyInvitingWorkspace @remote {
+type DiscoveredInvitingWorkspace @remote {
     id: ID!
     name: String!
     displayName: String
-    hasPhoto: MyInvitingWorkspacePhoto
-    createdBy: MyWorkspacePerson
+    hasPhoto: DiscoveredInvitingWorkspacePhoto
+    createdBy: DiscoveredWorkspacePerson
 }
 
-type MyInvitingWorkspacePhoto @remote {
+type DiscoveredInvitingWorkspacePhoto @remote {
     id: ID!
     imageSmall: String
 }
@@ -382,7 +382,7 @@ DISCOVERY_QUERIES = '''    """
     own user record and roles there. Answered from the workspaces themselves, whichever
     workspace the request names, or none.
     """
-    myWorkspaces: [MyWorkspace] @discovery(query: """
+    discoverWorkspaces: [DiscoveredWorkspace] @discovery(query: """
         query ($email: String!) {
             queryWorkspace(filter: { and: { deleted: false } }) @cascade(fields: ["hasUser"]) {
                 id
@@ -405,7 +405,7 @@ DISCOVERY_QUERIES = '''    """
     The invitations sent to the caller's email, each with the workspace it is from: all
     of them, those that expire after a time, or the ones with the given IDs.
     """
-    myInvitations(id: [ID!], expiry: DateTime): [MyInvitation] @discovery(query: """
+    discoverInvitations(id: [ID!], expiry: DateTime): [DiscoveredInvitation] @discovery(query: """
         query ($email: String!, $id: [ID!], $expiry: DateTime) {
             queryUserInvitation(filter: { id: $id, expiry: { gt: $expiry } }) @cascade(fields: ["id", "forUser"]) {
                 id
@@ -438,7 +438,7 @@ DISCOVERY_QUERIES = '''    """
 
 def declare_discovery(schema):
     """The schema with the discovery queries declared. One that has them is left as it is."""
-    if "    myWorkspaces: [MyWorkspace] @discovery(" in schema:
+    if "    discoverWorkspaces: [DiscoveredWorkspace] @discovery(" in schema:
         return schema
     head = "\ntype Query {\n"
     if schema.count(head) != 1:

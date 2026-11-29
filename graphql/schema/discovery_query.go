@@ -18,7 +18,7 @@ import (
 // SPIKE: a declared discovery query.
 //
 //	type Query {
-//	  myWorkspaces: [MyWorkspace] @discovery(query: """
+//	  discoverWorkspaces: [DiscoveredWorkspace] @discovery(query: """
 //	    query ($email: String!) {
 //	      queryWorkspace @cascade(fields: ["hasUser"]) {
 //	        name

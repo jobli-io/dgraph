@@ -59,13 +59,13 @@ type Note @auth(query: %s) {
 
 # What a person may read with no workspace named: these two queries, and nothing else
 # when discovery is "declared". Each is run in the workspaces the caller is found in.
-type MyWorkspace @remote { name: String! title: String owner: MyMember members: [MyMember] }
-type MyMember @remote { email: String status: String role: String }
-type MyInvitation @remote { email: String status: String inWorkspace: MyWorkspaceName }
-type MyWorkspaceName @remote { name: String title: String }
+type DiscoveredWorkspace @remote { name: String! title: String owner: DiscoveredMember members: [DiscoveredMember] }
+type DiscoveredMember @remote { email: String status: String role: String }
+type DiscoveredInvitation @remote { email: String status: String inWorkspace: DiscoveredWorkspaceName }
+type DiscoveredWorkspaceName @remote { name: String title: String }
 
 type Query {
-  myWorkspaces: [MyWorkspace] @discovery(query: """
+  discoverWorkspaces: [DiscoveredWorkspace] @discovery(query: """
     query ($email: String!) {
       queryWorkspace @cascade(fields: ["members"]) {
         name title
@@ -73,7 +73,7 @@ type Query {
         members(filter: { email: { eq: $email }, status: { eq: "ACTIVE" } }) { email status role }
       }
     }""")
-  myInvitations(status: String): [MyInvitation] @discovery(query: """
+  discoverInvitations(status: String): [DiscoveredInvitation] @discovery(query: """
     query ($email: String!, $status: String) {
       queryMember(filter: { email: { eq: $email }, status: { eq: $status } }) {
         email status
@@ -90,8 +90,8 @@ PEOPLE = {
     "globex": [("gina", "ACTIVE", "owner"), ("ann", "ACTIVE", "reader")],
     "initech": [("ivan", "ACTIVE", "owner"), ("ann", "INVITED", "reader")],
 }
-DECLARED = ('{ myWorkspaces { name owner { email } members { status role } } '
-            'myInvitations(status: "INVITED") { status inWorkspace { name title } } }')
+DECLARED = ('{ discoverWorkspaces { name owner { email } members { status role } } '
+            'discoverInvitations(status: "INVITED") { status inWorkspace { name title } } }')
 LIST = ('{ queryWorkspace { name title owner { email } members(filter: {email: {eq: "%s@example.test"}}) { status role } } }')
 INVITES = '{ queryMember(filter: {status: {eq: "INVITED"}}) { email status inWorkspace { name title } } }'
 
@@ -162,7 +162,7 @@ def run(label, flags):
             print("      first time %.0f ms, again %.1f ms" % (cold, warm))
         d, _ = ask(c, token("acme", "ann"), DECLARED)
         print("    ann, naming acme: %s" % ("the same as with none named" if d == ask(c, token("*", "ann"), DECLARED)[0] else short(d, 400)))
-        d, _ = ask(c, token("*", "ann"), '{ a: myWorkspaces { n: name __typename } }')
+        d, _ = ask(c, token("*", "ann"), '{ a: discoverWorkspaces { n: name __typename } }')
         print("    ann, taking only the name, under another name: %s" % short(d))
 
         d, _ = ask(c, token("*", "ann"), '{ a: getWorkspace(name: "globex") { name title } b: getWorkspace(name: "initech") { name } }')

@@ -414,8 +414,8 @@ func TestADeclaredDiscoveryQuery(t *testing.T) {
 			nick: String @search(by: [hash])
 		}
 		type App @scope(plane: control) { slug: String! @id }
-		type MyWorkspace @remote { name: String! title: String members: [MyStanding] }
-		type MyStanding @remote { status: String }
+		type DiscoveredWorkspace @remote { name: String! title: String members: [DiscoveredStanding] }
+		type DiscoveredStanding @remote { status: String }
 		# Dgraph.Authorization {"VerificationKey":"secret","Header":"X-Auth","Namespace":"https://x/claims","Algo":"HS256"}
 	`
 	load := func(query string) (Schema, error) {
@@ -433,20 +433,20 @@ func TestADeclaredDiscoveryQuery(t *testing.T) {
 	}`
 
 	t.Run("declared, read and described", func(t *testing.T) {
-		sch, err := load(`type Query { myWorkspaces(status: String): [MyWorkspace] @discovery(query: "` + strings.ReplaceAll(good, "\n", " ") + `") }`)
+		sch, err := load(`type Query { discoverWorkspaces(status: String): [DiscoveredWorkspace] @discovery(query: "` + strings.ReplaceAll(good, "\n", " ") + `") }`)
 		require.NoError(t, err)
-		dq := sch.DiscoveryQuery("myWorkspaces")
+		dq := sch.DiscoveryQuery("discoverWorkspaces")
 		require.NotNil(t, dq)
 		require.Equal(t, []string{"status"}, dq.Args)
 		require.Equal(t, []string{"email"}, dq.Claims)
 		require.Equal(t, "queryWorkspace", dq.Root)
-		require.Equal(t, "MyWorkspace", dq.Returns)
-		require.Equal(t, []string{"myWorkspaces"}, sch.Queries(DeclaredDiscoveryQuery))
+		require.Equal(t, "DiscoveredWorkspace", dq.Returns)
+		require.Equal(t, []string{"discoverWorkspaces"}, sch.Queries(DeclaredDiscoveryQuery))
 		require.Nil(t, sch.DiscoveryQuery("queryWorkspace"))
 	})
 
 	one := func(q string) string {
-		return `type Query { mine: [MyWorkspace] @discovery(query: "` + strings.ReplaceAll(q, "\n", " ") + `") }`
+		return `type Query { mine: [DiscoveredWorkspace] @discovery(query: "` + strings.ReplaceAll(q, "\n", " ") + `") }`
 	}
 	for name, c := range map[string]struct{ schema, want string }{
 		"it must be anchored to the caller": {
@@ -465,7 +465,7 @@ func TestADeclaredDiscoveryQuery(t *testing.T) {
 			"not anchored to the caller"},
 		"it produces all of its answer": {
 			one(`query ($email: String!) { queryWorkspace @cascade { name members(filter: { email: { eq: $email } }) { status } } }`),
-			"does not produce MyWorkspace.title"},
+			"does not produce DiscoveredWorkspace.title"},
 		"it is a query of a tenant's records": {
 			one(`query { queryApp { slug } }`), "is in the control plane"},
 		"it is one query": {
@@ -473,10 +473,10 @@ func TestADeclaredDiscoveryQuery(t *testing.T) {
 		"it is valid against the schema": {
 			one(`query ($email: String!) { queryWorkspace { nope } }`), "the query is not valid"},
 		"an argument is a variable of the query": {
-			`type Query { mine(extra: String): [MyWorkspace] @discovery(query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
+			`type Query { mine(extra: String): [DiscoveredWorkspace] @discovery(query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
 			"the argument extra is not a variable"},
 		"an argument and its variable are declared alike": {
-			`type Query { mine(status: Int): [MyWorkspace] @discovery(query: "query ($email: String!, $status: String) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email }, status: { eq: $status } }) { status } } }") }`,
+			`type Query { mine(status: Int): [DiscoveredWorkspace] @discovery(query: "query ($email: String!, $status: String) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email }, status: { eq: $status } }) { status } } }") }`,
 			"must be declared alike"},
 		"it answers with a list of a @remote type": {
 			`type Query { mine: [Workspace] @discovery(query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
