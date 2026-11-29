@@ -1460,6 +1460,13 @@ func runPostValidate(
 		"startTs": startTs,
 	}
 	if mutResp != nil && mutResp.Txn != nil {
+		// SPIKE: where ACL is on, whoever goes on working in this transaction has to
+		// present the hash the alpha made for it (its start timestamp and namespace,
+		// under the cluster's secret). The code this is handed to writes inside the
+		// transaction, so it is handed the hash with the timestamp.
+		if mutResp.Txn.Hash != "" {
+			txnMap["hash"] = mutResp.Txn.Hash
+		}
 		if len(mutResp.Txn.Keys) > 0 {
 			txnMap["keys"] = mutResp.Txn.Keys
 		}

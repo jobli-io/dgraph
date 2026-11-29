@@ -430,6 +430,9 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	}
 
 	now := time.Now()
+	if authorization.IsUnsigned(token) {
+		return t.resolveStated(ctx, token, now)
+	}
 	t.mu.RLock()
 	cached, ok := t.tokens[token]
 	t.mu.RUnlock()
@@ -536,6 +539,74 @@ func (t *jwtTenantResolver) namesNoTenant(ws string) bool {
 		}
 	}
 	return false
+}
+
+// statedFor is how long an unsigned token stays readable after a caller who may state
+// claims presented it: long enough for the request it came with, and for what the
+// engine asks on that request's behalf, to finish.
+const statedFor = 2 * time.Minute
+
+// mayStateClaims returns the ACL user of the request if it is one who may state claims
+// in place of a signed token: a guardian of the root namespace, by Dgraph's own access
+// token. It is asked of the request itself, each time: nothing about it is remembered.
+func mayStateClaims(ctx context.Context) (string, bool) {
+	if !x.WorkerConfig.AclEnabled {
+		return "", false
+	}
+	p, err := x.ACLAuthenticator().Authenticate(ctx)
+	if err != nil || p == nil || p.Method != x.MethodACL {
+		return "", false
+	}
+	if ns, ok := p.Claims["namespace"].(float64); !ok || uint64(ns) != x.RootNamespace {
+		return "", false
+	}
+	if !x.IsSuperAdmin(p.Groups) {
+		return "", false
+	}
+	return p.Subject, true
+}
+
+// resolveStated attributes a request that carries an unsigned token: claims stated by
+// one of the deployment's own services, acting as the system (authorization/stated.go).
+//
+// It is taken only from a caller who may state claims, checked on every such request
+// and never from what an earlier one was answered. The tenant is the one the claims
+// name. The door is not asked: the service is not a member of anything, it is vouched
+// for by its own ACL identity, and a tenant's first records are written this way,
+// before anyone holds anything in it.
+func (t *jwtTenantResolver) resolveStated(ctx context.Context, token string, now time.Time) (context.Context, error) {
+	who, ok := mayStateClaims(ctx)
+	if !ok {
+		return ctx, errors.New("auth token rejected: the token is unsigned. Only a service that is a guardian of the " +
+			"root namespace, by its ACL access token, may state claims")
+	}
+	meta := rootAuthMeta()
+	if meta == nil {
+		return ctx, errors.New("cannot read the stated claims: the root namespace's GraphQL " +
+			"schema declares no Dgraph.Authorization")
+	}
+	authorization.AcceptStatedToken(token, now.Add(statedFor))
+	vctx := metadata.NewIncomingContext(context.Background(),
+		metadata.Pairs(string(authorization.AuthJwtCtxKey), token))
+	claims, err := meta.ExtractCustomClaims(vctx)
+	if err != nil {
+		return ctx, errors.Wrap(err, "stated claims rejected")
+	}
+	ws, _ := claims.AuthVariables[t.claimName()].(string)
+	ns := x.RootNamespace
+	discovery := ws == "" || t.namesNoTenant(ws)
+	if !discovery {
+		found, ok, err := t.lookup(ws, now)
+		if err != nil {
+			return ctx, errors.Wrap(err, "namespace registry lookup failed")
+		}
+		if !ok {
+			return ctx, errors.Errorf("no namespace is registered under the name %q", ws)
+		}
+		ns = found
+	}
+	glog.V(2).Infof("partition system: %s states claims for %q in namespace %d", who, claims.Subject, ns)
+	return x.AttachDiscovery(x.AttachNamespace(ctx, ns), discovery), nil
 }
 
 // claimName returns the claim that names a request's tenant. The schema says which

@@ -9,6 +9,11 @@ Two kinds of caller, and nothing else:
   an operator     a named ACL user: a guardian of the root namespace, who may log in to a
                   partition under their own name. Recorded by name in the audit log.
 
+And one of the second kind that acts for the first: the deployment's own service, an ACL
+guardian under its own name, which states the claims a rule asks for (an unsigned token)
+where it used to sign a token with the gateway's key. A workspace's first records are
+written that way: nobody holds anything in an empty partition, so its door lets nobody in.
+
 A fresh small cluster: --acl, --security "anonymous=none", partition-resolver=jwt,
 partition-door=true. Two workspaces, seeded by the operator:
 
@@ -34,7 +39,11 @@ MEMBER = ('{ rule: "query($sub: String!) { query%s { inWorkspace { members(filte
           'status: {eq: \\"ACTIVE\\"}}) { userId } } } }" }')
 SCHEMA = '''
 type Workspace @tenant(claim: "ws", name: "name", discovery: ["*"]) @auth(query:
-  { rule: "query($sub: String!) { queryWorkspace { members(filter: {userId: {eq: $sub}, status: {eq: \\"ACTIVE\\"}}) { userId } } }" }) {
+  { rule: "query($sub: String!) { queryWorkspace { members(filter: {userId: {eq: $sub}, status: {eq: \\"ACTIVE\\"}}) { userId } } }" },
+  # as Jobli has it: a workspace is added by the system client, for the caller, who is in it
+  add: { and: [
+    { rule: "{$azp: { eq: \\"the-system\\" } }" },
+    { rule: "query($sub: String!) { queryWorkspace { members(filter: {userId: {eq: $sub}}) { userId } } }" } ] }) {
   id: ID!
   name: String! @id
   title: String
@@ -98,6 +107,12 @@ def short(r, n=110):
     return "ok " + json.dumps(d)[:n] if d is not None else "ok " + json.dumps({k: v for k, v in r.items() if k != "extensions"})[:n]
 
 
+def stated(ws, who, azp="the-system"):
+    """Claims as a service states them: a token of the usual shape, unsigned."""
+    claims = {"sub": "id-" + who, "email": who + "@example.test", "azp": azp, "ws": ws}
+    return R.token(None, alg="none", sub="id-" + who, extra={R.CLAIMS_NS: claims})
+
+
 def seed(ws, people):
     lines = ['_:w <dgraph.type> "Workspace" .', '_:w <Workspace.name> "%s" .' % ws, '_:w <Workspace.title> "%s Ltd" .' % ws.title(),
              '_:n <dgraph.type> "Note" .', '_:n <Note.text> "a note of %s" .' % ws, "_:n <Note.inWorkspace> _:w ."]
@@ -109,6 +124,64 @@ def seed(ws, people):
         if i == 0:
             lines.append("_:w <Workspace.owner> %s ." % m)
     return "{ set {\n%s\n} }" % "\n".join(lines)
+
+
+def system(c, groot, alice_in_acme):
+    """The deployment's service, as itself: it makes a workspace nobody is in yet."""
+    print("\n\nthe service that acts as the system")
+    admin(c, 'mutation { addUser(input: [{name: "svc-system", password: "password12", groups: [{name: "guardians"}]}]) { user { name } } }', groot)
+    admin(c, 'mutation { addUser(input: [{name: "carol", password: "password12"}]) { user { name } } }', groot)
+    time.sleep(3)
+    svc, why = login(c, "svc-system", 0, "password12")
+    carol, _ = login(c, "carol", 0, "password12")
+    print("  svc-system, a guardian, logs in to the root namespace: %s" % ("a token" if svc else "REFUSED: %s" % why))
+    r = admin(c, "mutation($n: String) { addNamespace(input: {name: $n}) { namespaceId } }", svc, {"n": "newco"})
+    print("  it makes the partition newco:                         %s" % short(r, 60))
+    time.sleep(1)
+
+    ADD = json.dumps({"query": 'mutation { addWorkspace(input: [{name: "newco", title: "Newco Ltd", '
+                               'members: [{userId: "id-ann", email: "ann@example.test", status: "ACTIVE", role: "owner"}]}]) { workspace { id members { id } } } }'})
+    OWN = 'mutation($w: ID!, $m: ID!) { updateWorkspace(input: {filter: {id: [$w]}, set: {owner: {id: $m}}}) { numUids } }'
+    READ = json.dumps({"query": "{ queryWorkspace { name owner { email } } aggregateMember { count } }"})
+    claims = stated("newco", "ann")
+
+    print("\n  ann makes newco herself, with her own signed token naming it:")
+    print("      %s" % short(call(c, "/graphql", ADD, headers=R.auth(token("newco", "ann")))))
+    print("  the stated claims with no ACL token at all:")
+    print("      %s" % short(call(c, "/graphql", ADD, headers=R.auth(claims))))
+    print("  the stated claims with the ACL token of carol, a root user who is no guardian:")
+    print("      %s" % short(call(c, "/graphql", ADD, headers=dict(R.auth(claims), **{ACL: carol}))))
+    print("  the stated claims with the ACL token alice holds for the partition acme:")
+    print("      %s" % short(call(c, "/graphql", ADD, headers=dict(R.auth(claims), **{ACL: alice_in_acme}))))
+    print("  svc-system stating that it is the web app's client, not the system client:")
+    print("      %s" % short(call(c, "/graphql", ADD, headers=dict(R.auth(stated("newco", "ann", azp="web-app")), **{ACL: svc}))))
+    print("  svc-system stating the system client, for ann, in newco:")
+    as_system = dict(R.auth(claims), **{ACL: svc})
+    r = call(c, "/graphql", ADD, headers=as_system)
+    print("      %s" % short(r))
+    made = (((r.get("data") or {}).get("addWorkspace") or {}).get("workspace") or [None])[0]
+    if made:
+        r = call(c, "/graphql", json.dumps({"query": OWN, "variables": {"w": made["id"], "m": made["members"][0]["id"]}}), headers=as_system)
+        print("  ... and makes ann its owner:                          %s" % short(r, 50))
+    print("  svc-system stating the system client for gina, who is not in what is being added:")
+    print("      %s" % short(call(c, "/graphql", ADD.replace("newco", "other"), headers=dict(R.auth(stated("newco", "gina")), **{ACL: svc}))))
+    print("  svc-system, the same way, by DQL in newco:")
+    print("      %s" % short(call(c, "/query", "{ q(func: has(Workspace.name)) { n: Workspace.name } }", "application/dql", as_system)))
+    time.sleep(3)
+    print("  ann, with her own signed token naming newco, afterwards:")
+    print("      %s" % short(call(c, "/graphql", READ, headers=R.auth(token("newco", "ann")))))
+    print("  gina, with her own signed token naming newco:")
+    print("      %s" % short(call(c, "/graphql", READ, headers=R.auth(token("newco", "gina")))))
+
+    print("\n  the service passing on a caller's own signed token, with its ACL token beside it:")
+    Q = json.dumps({"query": "{ queryWorkspace { name } aggregateMember { count } }"})
+    print("      ann in acme:            %s" % short(call(c, "/graphql", Q, headers=dict(R.auth(token("acme", "ann")), **{ACL: svc}))))
+    print("      gina in acme (no member): %s" % short(call(c, "/graphql", Q, headers=dict(R.auth(token("acme", "gina")), **{ACL: svc}))))
+    print("      ann in acme, by DQL:    %s" % short(call(c, "/query", "{ q(func: has(Note.text)) { count(uid) } }", "application/dql",
+                                                         dict(R.auth(token("acme", "ann")), **{ACL: svc}))))
+    r = call(c, "/mutate?commitNow=true", '{ set { _:x <Note.text> "by the service, as ann" . } }', "application/rdf",
+             dict(R.auth(token("acme", "ann")), **{ACL: svc}))
+    print("      ann in acme, a DQL write: %s" % short(r, 60))
 
 
 def main():
@@ -178,6 +251,7 @@ def main():
             for name, op in ops:
                 print("    %-18s %s" % (name, short(op(headers))))
 
+        system(c, groot, alice)
     finally:
         c.stop()
     print("\nthe audit log, by caller:")

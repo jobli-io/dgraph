@@ -37,6 +37,7 @@ import collections
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -90,7 +91,13 @@ ARMS = {
     # a mutation defines them as it goes, and partition-new-predicates keeps that
     # ... and discovery: a query with no workspace named is run in the workspaces its caller is in
     "target": (GRAPH, T.TARGET + "; partition-new-predicates=true; partition-discovery=true; partition-discovery-ttl=5s", True),
+    # The target with nothing left open (--real only): ACL on, no request taken without a
+    # credential, and the door on every partition. End users come in by the gateway's token,
+    # lambda under an ACL identity of its own (it states the system client's claims where it
+    # used to sign them), and the suite's direct database calls as a named operator.
+    "closed": (GRAPH, T.TARGET + T.DOOR + "; partition-new-predicates=true; partition-discovery=true; partition-discovery-ttl=5s", True),
 }
+CLOSED_SECURITY = "whitelist=0.0.0.0/0; anonymous=none"
 
 
 def sh(args, cwd=None, check=True):
@@ -123,9 +130,22 @@ class Stack:
             print("today is origin/dev at: %s" % dev_checkout())
         bundle = L.build(os.path.join(self.src, "lambda"), os.path.join(RUN, "lambda-e2e-%s" % self.arm))
         schema = open(os.path.join(self.src, ".graphql")).read()
+        self.closed = self.arm == "closed"
+        self.identity = self.operator = None
+        if self.closed and not REAL:
+            raise SystemExit("the closed arm runs with --real: its alpha is a container")
         if REAL:
-            self.c = c = DockerCluster("e2", 520, NETWORK, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + [
+            secret = None
+            if self.closed:
+                secret = os.path.join(RUN, "e2-acl-secret")
+                open(secret, "w").write(secrets.token_hex(16))
+                # two ACL users made for the run, each with a password made for it
+                self.identity = ("svc-lambda", secrets.token_hex(12))
+                self.operator = ("e2e-operator", secrets.token_hex(12))
+            self.c = c = DockerCluster("e2", 520, NETWORK, flags=P.OFF, acl_secret=secret, extra_alpha_args=P.ALPHA_ARGS + [
                 "--graphql", "lambda-url=http://%s:8686/graphql-worker" % L.NAME])
+            if self.closed:
+                c.security = CLOSED_SECURITY
             self.tap = None
             if WITH_AGENTS:
                 RS.start_agents(AGENTS, AGENTS_PORT, REAL_TARGET, GRAPH)
@@ -136,19 +156,30 @@ class Stack:
                 "http://agents:8000", "http://%s:8000" % AGENTS)
             admin = RS.start_gateway_admin(GATEWAY_ADMIN, NETWORK)
             L.start(bundle, self.as_caller, real="http://%s:8080" % AUTOMATION, network=NETWORK, alpha=c.alpha_internal(),
-                    gateway_admin=admin)
+                    gateway_admin=admin, identity=self.identity)
         else:
             self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA])
             self.tap = L.Tap(c.alpha_http(0)).start()
             L.start(bundle, self.as_caller)
-        c.start()
-        c.wait_ready(0, timeout=300)
+        if self.closed:
+            # nothing is answered without a credential: log in as the root guardian the alpha
+            # starts with, and make the two users the run needs, both guardians
+            c.start(wait=False)
+            c.wait_healthy(0)
+            c.login_acl()
+            for user, password in (self.identity, self.operator):
+                c.admin('mutation($u: String!, $p: String!) { addUser(input: [{name: $u, password: $p, groups: [{name: "guardians"}]}]) '
+                        "{ user { name } } }", variables={"u": user, "p": password})
+            c.wait_ready(0, timeout=300)
+        else:
+            c.start()
+            c.wait_ready(0, timeout=300)
         r = c.admin("mutation($s: String!) { updateGQLSchema(input: { set: { schema: $s } }) { gqlSchema { id } } }",
                     variables={"s": schema}, check=False)
         if r.get("errors"):
             raise SystemExit("the schema of %s was refused: %s" % (self.arm, json.dumps(r["errors"])[:600]))
         c.wait_idle(ops=("opIndexing",))
-        if self.arm == "target":
+        if self.arm in ("target", "closed"):
             # The suite signs in as two OAuth clients. Today a client's first write makes a
             # bare app record for it. In the target state an app is a record of the catalogue
             # and cannot be made from inside a workspace: a client has to be registered, as
@@ -184,9 +215,12 @@ class Stack:
                      "-automation-url=http://localhost:%d" % AUTOMATION_PORT]
         else:
             args.append("-local")
-        if self.arm == "target":
+        if self.arm in ("target", "closed"):
             # the suite's own direct database calls are addressed to a workspace's partition
             args += ["-partitions", "-jwt-secret=%s" % P.SECRET]
+        if self.closed:
+            # ... and made as a named operator, not with a token the suite signs for itself
+            args += ["-acl-user=%s" % self.operator[0], "-acl-password=%s" % self.operator[1]]
         return args + extra
 
 

@@ -424,6 +424,11 @@ func (a *AuthMeta) validateThroughJWKUrl(jwtStr string) (*jwt.Token, error) {
 func (a *AuthMeta) validateJWTCustomClaims(jwtStr string) (*CustomClaims, error) {
 	var token *jwt.Token
 	var err error
+	// SPIKE: claims a trusted service stated (stated.go). Anything else unsigned fails
+	// below as it always did: no signing method is "none".
+	if IsUnsigned(jwtStr) {
+		return a.statedClaims(jwtStr)
+	}
 	// Verification through JWKUrl
 	if len(a.JWKUrls) != 0 {
 		token, err = a.validateThroughJWKUrl(jwtStr)

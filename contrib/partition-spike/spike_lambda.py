@@ -227,7 +227,7 @@ def stop():
     subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
 
 
-def start(bundle, as_caller, notify=True, real=None, network=None, alpha=None, gateway_admin=None):
+def start(bundle, as_caller, notify=True, real=None, network=None, alpha=None, gateway_admin=None, identity=None):
     """Runs the bundle in the stock runtime, on the port the proof cluster's alpha calls.
 
     real: run it as graph/docker-compose.yml runs the dev lambda, to be used with the real
@@ -244,6 +244,9 @@ def start(bundle, as_caller, notify=True, real=None, network=None, alpha=None, g
            "LAMBDA_DQL_AS_CALLER": "true" if as_caller else "false", "TOKEN_ENCRYPTION_KEY": TOKEN_KEY,
            # with its DQL as the caller, lambda is in the target state: a workspace it makes gets its partition
            "LAMBDA_PARTITIONS": "true" if as_caller else "false"}
+    if identity:
+        # lambda's own identity at an alpha that runs with ACL: (user, password)
+        env.update(DGRAPH_ACL_USER=identity[0], DGRAPH_ACL_PASSWORD=identity[1])
     if gateway_admin:
         # where lambda registers OAuth clients: a stand-in for the gateway's admin API
         env.update(GATEWAY_INTERNAL=gateway_admin, GATEWAY_INTERNAL_ADMIN_KEY="spike")

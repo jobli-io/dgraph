@@ -2168,12 +2168,15 @@ func validateNamespace(ctx context.Context, tc *api.TxnContext) error {
 		return nil
 	}
 
-	// SPIKE: an end user has no ACL token to read a namespace from. Their request was
-	// attributed by the tenant resolver, which overwrote whatever the client sent, and
-	// the hash was made for that namespace when the transaction started.
+	// SPIKE: where a deployment's own tenant resolver is installed, the namespace a
+	// request acts in is the one that resolver gave it, which need not be the one in an
+	// ACL token: an end user has no ACL token, and a service that is an ACL user of the
+	// root namespace acts in the partition its claims name. The hash was made for the
+	// resolved namespace when the transaction started, and it cannot be made without
+	// the cluster's secret, so a namespace the client put on the request gets nowhere.
 	var ns uint64
 	var err error
-	if tenantTokenCaller(ctx) {
+	if x.TenantResolverInstalled() {
 		ns, err = x.ExtractNamespace(ctx)
 	} else {
 		ns, err = x.ExtractNamespaceFrom(ctx)

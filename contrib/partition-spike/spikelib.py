@@ -19,6 +19,7 @@ import urllib.request
 ROOT = os.environ.get("SPIKE_ROOT", "/Users/idowuayoola/Documents/jobli/.spike-cache")
 BIN = os.environ.get("SPIKE_BIN", os.path.join(ROOT, "bin", "dgraph-spike"))
 NS_HEADER = "x-dgraph-partition-ns"
+ACL_HEADER = "X-Dgraph-AccessToken"
 TELEMETRY = "reports=false; sentry=false;"
 
 
@@ -36,6 +37,8 @@ class Cluster:
         # the alpha's --security: who may call the admin API by address, and (anonymous=none)
         # whether a request with no credential is taken at all
         self.security = "whitelist=127.0.0.1"
+        # an ACL access token to send with every request of this object's own (set by login_acl)
+        self.acl = None
         self.dir = os.path.join(ROOT, "run", name)
         self.procs = {}
         if fresh:
@@ -136,6 +139,8 @@ class Cluster:
         req.add_header("Content-Type", ctype)
         if ns is not None:
             req.add_header(NS_HEADER, str(ns))
+        if self.acl and ACL_HEADER not in (headers or {}):
+            req.add_header(ACL_HEADER, self.acl)
         for k, v in (headers or {}).items():
             req.add_header(k, v)
         try:
@@ -147,6 +152,36 @@ class Cluster:
                 return json.loads(raw)
             except ValueError:
                 return {"errors": [{"message": raw.decode(errors="replace")[:300]}]}
+
+    def wait_healthy(self, i=0, timeout=300):
+        """Waits until alpha i says it is healthy: all that can be asked of an alpha that
+        takes no request without a credential, before there is one to give."""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                with urllib.request.urlopen(self.alpha_http(i) + "/health", timeout=5) as r:
+                    if json.loads(r.read())[0].get("status") == "healthy":
+                        return
+            except Exception:
+                pass
+            time.sleep(1)
+        raise SystemExit("alpha %d of %s not healthy after %ds" % (i, self.name, timeout))
+
+    def login_acl(self, user="groot", password="password", ns=0, timeout=180):
+        """Logs in to the alpha's ACL and sends the token with every request from here on."""
+        end = time.time() + timeout
+        why = ""
+        while time.time() < end:
+            self.acl = None
+            r = self.post("/admin", json.dumps({"query": 'mutation { login(userId: "%s", password: "%s", namespace: %d) '
+                                                         "{ response { accessJWT } } }" % (user, password, ns)}))
+            tok = (((r.get("data") or {}).get("login") or {}).get("response") or {}).get("accessJWT")
+            if tok:
+                self.acl = tok
+                return tok
+            why = json.dumps(r.get("errors"))[:200]
+            time.sleep(2)
+        raise SystemExit("%s could not log in to %s: %s" % (user, self.name, why))
 
     def dql(self, query, ns=None, i=0, headers=None):
         return self.post("/query", query, ns, "application/dql", i, headers)
@@ -272,11 +307,18 @@ class DockerCluster(Cluster):
     can be started again with other flags and keep it."""
     IMAGE = "alpine:latest"
 
-    def __init__(self, name, offset, network, flags="partition-namespaces=true", extra_alpha_args=None, fresh=True):
+    def __init__(self, name, offset, network, flags="partition-namespaces=true", extra_alpha_args=None, fresh=True,
+                 acl_secret=None):
         self.network = network
+        # the file that holds the ACL secret, on this host: with one, the alpha runs with ACL on
+        self.acl_secret = acl_secret
         if not os.path.exists(os.path.join(BIN_LINUX_DIR, "dgraph")):
             raise SystemExit("no Linux build of the engine in %s (see spikelib.BIN_LINUX_DIR)" % BIN_LINUX_DIR)
         super().__init__(name, offset, alphas=1, flags=flags, extra_alpha_args=extra_alpha_args, fresh=fresh)
+        # Requests reach the alpha from the other containers and, through the published port,
+        # from this host: any address may ask. The port is published on 127.0.0.1 only, and of
+        # the tunnel's router only /graphql leads here.
+        self.security = "whitelist=0.0.0.0/0"
         if fresh:
             for c in (self.alpha_name(), self.zero_name()):
                 subprocess.run(["docker", "rm", "-f", c], capture_output=True)
@@ -298,6 +340,8 @@ class DockerCluster(Cluster):
         cmd = ["docker", "run", "-d", "--name", name, "--network", self.network,
                "-e", "DGRAPH_TABLET_SIZE_INTERVAL=20s",
                "-v", "%s:/spikebin:ro" % BIN_LINUX_DIR, "-v", "%s-data:/data" % name, "-w", "/data"]
+        if self.acl_secret:
+            cmd += ["-v", "%s:/acl-secret:ro" % self.acl_secret]
         if publish:
             cmd += ["-p", publish]
         r = subprocess.run(cmd + [self.IMAGE, "/spikebin/dgraph"] + args, capture_output=True, text=True)
@@ -310,14 +354,12 @@ class DockerCluster(Cluster):
                                              "--telemetry", TELEMETRY, "--logtostderr", "-v=2"])
 
     def start_alpha(self, i=0):
-        # Requests reach the alpha from the other containers and, through the published port,
-        # from this host: any address may ask. The port is published on 127.0.0.1 only, and of
-        # the tunnel's router only /graphql leads here.
+        acl = ["--acl", "secret-file=/acl-secret"] if self.acl_secret else []
         self._run("alpha0", self.alpha_name(), ["alpha", "--my=%s:7080" % self.alpha_name(),
                                                 "--zero=%s:5080" % self.zero_name(), "--telemetry", TELEMETRY,
-                                                "--security", "whitelist=0.0.0.0/0",
+                                                "--security", self.security,
                                                 "--feature-flags", self.flags, "--cache", "size-mb=512",
-                                                "--logtostderr", "-v=2"] + self.extra,
+                                                "--logtostderr", "-v=2"] + acl + self.extra,
                   publish="127.0.0.1:%d:8080" % (8080 + self.offset))
 
     def stop_alpha(self, i=0, sig=None):
