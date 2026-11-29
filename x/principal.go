@@ -55,6 +55,13 @@ const (
 	// MethodInternal is in-process Dgraph code acting on its own behalf, holding no
 	// request credential.
 	MethodInternal = "internal"
+	// SPIKE: MethodTenantToken is the deployment's own token for its end users: the
+	// auth JWT the root namespace's GraphQL schema declares (Dgraph.Authorization),
+	// signed by the deployment's gateway. It says who the end user is and which
+	// tenant they ask for. It is not an ACL identity and holds no capability: what
+	// it may reach is its tenant's partition, if the partition lets it in, and
+	// there the schema's rules decide.
+	MethodTenantToken = "tenant-token"
 )
 
 // principalKey is the context key under which a verified Principal travels.

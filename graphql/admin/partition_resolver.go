@@ -114,7 +114,7 @@ func refusal(ws string) error {
 // that can hold a grant. Each question is a GraphQL query resolved in the
 // partition with the caller's own token, on a context the resolver does not
 // attribute again. They are asked in turn and the first record found settles it.
-func holdsAnything(ns uint64, headerName, token string) (bool, error) {
+func holdsAnything(ns uint64, headerName, token string, who *x.Principal) (bool, error) {
 	gh, ok := adminServerVar.gqlServer.(*graphqlHandler)
 	if !ok {
 		return false, errors.New("no GraphQL server to ask")
@@ -138,7 +138,9 @@ func holdsAnything(ns uint64, headerName, token string) (bool, error) {
 	door.asked.Add(1)
 	start := time.Now()
 	for i, q := range questions {
-		resp := r.Resolve(x.AttachTrustedTenant(context.Background(), ns),
+		// The question is asked as the caller: their token is on it, and so is who they
+		// are, or a cluster that takes no request without an identity would refuse it.
+		resp := r.Resolve(x.WithPrincipal(x.AttachTrustedTenant(context.Background(), ns), who),
 			&schema.Request{Query: q, Header: header})
 		if len(resp.Errors) > 0 {
 			return false, resp.Errors
@@ -180,6 +182,69 @@ func InstallJWTTenantResolver(claim string, dirTTL time.Duration) {
 	x.SetTenantCredentialAttacher(t.attach)
 	x.SetTenantResolver(t.resolve)
 	x.SetTenantForgetter(t.forget)
+	// The same token is the end user's identity: see tenantTokenAuthenticator.
+	x.SetAuthenticator(tenantTokenAuthenticator{inner: edgraph.PresharedAuthenticator()})
+}
+
+// tenantTokenAuthenticator adds the deployment's own token to the ways a caller is
+// identified. An operator or a service is an ACL user (or presents the --security
+// token) and is identified as before. An end user presents the auth JWT the root
+// schema declares, which the gateway signed: that is who vouches for them, and it
+// makes them an identified caller, of the method x.MethodTenantToken.
+//
+// With it a cluster can refuse every request that carries no credential
+// (--security "anonymous=none") and keep its end users, who are not ACL users.
+//
+// An ACL identity wins when a request carries both: it is the more specific one, and
+// it is Dgraph's own.
+type tenantTokenAuthenticator struct {
+	inner x.Authenticator
+}
+
+func (a tenantTokenAuthenticator) Name() string { return a.inner.Name() + "+tenant-token" }
+
+// tenantPrincipal is the identity a verified auth token gives its bearer.
+func tenantPrincipal(claims *authorization.CustomClaims) *x.Principal {
+	subject := claims.Subject
+	if subject == "" {
+		subject, _ = claims.AuthVariables["sub"].(string)
+	}
+	issuer := claims.Issuer
+	if issuer == "" {
+		issuer = "tenant-token"
+	}
+	return &x.Principal{
+		Issuer:  issuer,
+		Subject: subject,
+		Claims:  claims.AuthVariables,
+		Method:  x.MethodTenantToken,
+	}
+}
+
+func (a tenantTokenAuthenticator) Authenticate(ctx context.Context) (*x.Principal, error) {
+	p, err := a.inner.Authenticate(ctx)
+	if p != nil {
+		return p, nil
+	}
+	token, terr := presentedToken(ctx)
+	if terr != nil {
+		return nil, terr
+	}
+	if token == "" {
+		return nil, err
+	}
+	meta := rootAuthMeta()
+	if meta == nil {
+		return nil, errors.New("cannot verify the auth token: the root namespace's GraphQL " +
+			"schema declares no Dgraph.Authorization")
+	}
+	vctx := metadata.NewIncomingContext(context.Background(),
+		metadata.Pairs(string(authorization.AuthJwtCtxKey), token))
+	claims, cerr := meta.ExtractCustomClaims(vctx)
+	if cerr != nil {
+		return nil, errors.Wrap(cerr, "auth token rejected")
+	}
+	return tenantPrincipal(claims), nil
 }
 
 // forget drops what is remembered of a namespace that has been deleted: the names
@@ -354,6 +419,13 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		return ctx, err
 	}
 	if token == "" {
+		// No token of an end user. With ACL on the caller may be an operator or a
+		// service, an ACL user: the namespace is the one their access token was
+		// issued for (a guardian of the root namespace may log in to a partition).
+		// With ACL off, and for a request that carries nothing, it is the root.
+		if x.WorkerConfig.AclEnabled {
+			return x.ACLTenantResolver(ctx)
+		}
 		return x.AttachNamespace(ctx, x.RootNamespace), nil
 	}
 
@@ -411,7 +483,7 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	refused := false
 	if door.on && ns != x.RootNamespace {
 		answer, err, _ := door.asking.Do(token, func() (interface{}, error) {
-			return holdsAnything(ns, meta.GetHeader(), token)
+			return holdsAnything(ns, meta.GetHeader(), token, tenantPrincipal(claims))
 		})
 		in, _ := answer.(bool)
 		if err != nil {

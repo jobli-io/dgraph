@@ -111,6 +111,14 @@ func ClearIncomingNamespace(ctx context.Context) context.Context {
 	return metadata.NewIncomingContext(ctx, md)
 }
 
+// SPIKE: ACLTenantResolver is the built-in resolver, for a deployment-specific one to
+// fall back on: a request that carries none of the deployment's own credential is
+// attributed as it would be without that resolver, by its ACL access token. That is
+// how an operator, who is an ACL user and no tenant's member, reaches a namespace.
+func ACLTenantResolver(ctx context.Context) (context.Context, error) {
+	return aclTenantResolver(ctx)
+}
+
 // aclTenantResolver is the built-in resolver, and the only one an OSS build has.
 // It is the pre-seam body of AttachJWTNamespace, unchanged: same branches, same
 // returns, and the error is always nil.

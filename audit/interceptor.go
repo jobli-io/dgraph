@@ -238,6 +238,10 @@ func auditHttp(w *ResponseWriter, r *http.Request) {
 		user = getUser(token, false)
 	} else if token := r.Header.Get("X-Dgraph-AuthToken"); token != "" {
 		user = getUser(token, true)
+	} else if p := x.PrincipalFrom(x.AttachRequestIdentity(r.Context(), r)); p != nil && p.Subject != "" {
+		// SPIKE: a caller the installed authenticator identifies by something other than
+		// those two tokens: an end user, by the deployment's own token. The log names them.
+		user = p.Subject
 	} else {
 		user = getUser("", false)
 	}

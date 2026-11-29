@@ -2140,6 +2140,9 @@ func addQueryIfUnique(qctx context.Context, qc *queryContext) error {
 }
 
 func authorizeRequest(ctx context.Context, qc *queryContext) error {
+	if tenantTokenCaller(ctx) {
+		return authorizeTenantToken(ctx, qc)
+	}
 	if err := authorizeQuery(ctx, &qc.dqlRes, qc.graphql); err != nil {
 		return err
 	}
@@ -2165,7 +2168,16 @@ func validateNamespace(ctx context.Context, tc *api.TxnContext) error {
 		return nil
 	}
 
-	ns, err := x.ExtractNamespaceFrom(ctx)
+	// SPIKE: an end user has no ACL token to read a namespace from. Their request was
+	// attributed by the tenant resolver, which overwrote whatever the client sent, and
+	// the hash was made for that namespace when the transaction started.
+	var ns uint64
+	var err error
+	if tenantTokenCaller(ctx) {
+		ns, err = x.ExtractNamespace(ctx)
+	} else {
+		ns, err = x.ExtractNamespaceFrom(ctx)
+	}
 	if err != nil {
 		return err
 	}

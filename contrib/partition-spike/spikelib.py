@@ -33,6 +33,9 @@ class Cluster:
         self.flags = flags
         self.env = dict(os.environ, DGRAPH_TABLET_SIZE_INTERVAL="20s", **(env or {}))
         self.extra = extra_alpha_args or []
+        # the alpha's --security: who may call the admin API by address, and (anonymous=none)
+        # whether a request with no credential is taken at all
+        self.security = "whitelist=127.0.0.1"
         self.dir = os.path.join(ROOT, "run", name)
         self.procs = {}
         if fresh:
@@ -67,7 +70,7 @@ class Cluster:
         o = self.offset + i
         self._spawn("alpha%d" % i, ["alpha", "--my=localhost:%d" % (7080 + o), "-o", str(o),
                                     "--zero=" + self.zero_grpc(), "--telemetry", TELEMETRY,
-                                    "--security", "whitelist=127.0.0.1",
+                                    "--security", self.security,
                                     "--feature-flags", self.flags, "--cache", "size-mb=512",
                                     "--logtostderr", "-v=2"] + self.extra, self.alpha_dir(i))
 
