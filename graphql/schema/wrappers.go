@@ -3891,6 +3891,17 @@ func (fd *fieldDefinition) GetDefaultValue(
 	return getDefaultValue(fd.inSchema.schema, fd.fieldDef, action, parentTypeName, parent, auth, oldValue, removeValue)
 }
 
+// defaultTimeLayout is how a time the engine fills in itself is written: the current
+// time of a @default ($now, now()) and a time a @transform produces. RFC 3339 to the
+// millisecond.
+//
+// It was to the second. Two records made in the same second then carried the same time,
+// and a time a client sends (which has a fraction) could not be told from the time of a
+// record made just after it in that second: "the messages since I last read" missed any
+// message of the second the reading was in. The value is stored as a time either way,
+// so records written to the second compare correctly with these.
+const defaultTimeLayout = "2006-01-02T15:04:05.000Z07:00"
+
 func getDefaultValue(sch *ast.Schema, fd *ast.FieldDefinition,
 	action string,
 	parentTypeName string,
@@ -3924,7 +3935,7 @@ func getDefaultValue(sch *ast.Schema, fd *ast.FieldDefinition,
 		// matching Dgraph's wire format and keeping @validate/@transform consistent.
 		if fd.Type.Name() == "DateTime" {
 			if t, ok := expResult.(time.Time); ok {
-				return t.Format(time.RFC3339), nil
+				return t.Format(defaultTimeLayout), nil
 			}
 		}
 		return expResult, nil
@@ -3933,7 +3944,7 @@ func getDefaultValue(sch *ast.Schema, fd *ast.FieldDefinition,
 	// resolveDefaultNow returns the current time (or a fixed value in tests) for $now.
 	resolveNow := func() interface{} {
 		if flag.Lookup("test.v") == nil {
-			return time.Now().Format(time.RFC3339)
+			return time.Now().Format(defaultTimeLayout)
 		}
 		return "2000-01-01T00:00:00.00Z"
 	}
@@ -4275,7 +4286,7 @@ func getTransformValue(
 	// subsequent @validate expressions always see strings for DateTime fields.
 	if fd.Type.Name() == "DateTime" {
 		if t, ok := result.(time.Time); ok {
-			return t.Format(time.RFC3339), nil
+			return t.Format(defaultTimeLayout), nil
 		}
 	}
 	return result, nil
