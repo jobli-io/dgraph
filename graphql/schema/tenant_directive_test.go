@@ -489,6 +489,59 @@ func TestADeclaredDiscoveryQuery(t *testing.T) {
 		})
 	}
 
+	t.Run("for the deployment's own clients, in every tenant", func(t *testing.T) {
+		// not anchored to its caller, who is in no tenant: it says who it is for instead
+		sch, err := load(`type Query { all: [DiscoveredWorkspace] @discovery(claim: "azp", everywhere: ["the-system", "the-biller"],
+			query: "query { queryWorkspace { name title members { status } } }") }`)
+		require.NoError(t, err)
+		dq := sch.DiscoveryQuery("all")
+		require.NotNil(t, dq)
+		require.True(t, dq.RunsEverywhere())
+		require.Equal(t, "azp", dq.EverywhereClaim)
+		require.Equal(t, []string{"the-system", "the-biller"}, dq.Everywhere)
+
+		require.True(t, dq.Admits(map[string]interface{}{"azp": "the-biller", "email": "a@x.test"}))
+		require.False(t, dq.Admits(map[string]interface{}{"azp": "web-app"}), "another client")
+		require.False(t, dq.Admits(map[string]interface{}{"email": "the-system"}), "the value under another claim")
+		require.False(t, dq.Admits(map[string]interface{}{"azp": ""}), "an empty claim")
+		require.False(t, dq.Admits(map[string]interface{}{"azp": []interface{}{"the-system"}}), "a claim that is not a string")
+		require.False(t, dq.Admits(nil))
+
+		// a query run where its caller is found admits nobody this way
+		sch, err = load(`type Query { discoverWorkspaces(status: String): [DiscoveredWorkspace] @discovery(query: "` + strings.ReplaceAll(good, "\n", " ") + `") }`)
+		require.NoError(t, err)
+		found := sch.DiscoveryQuery("discoverWorkspaces")
+		require.False(t, found.RunsEverywhere())
+		require.False(t, found.Admits(map[string]interface{}{"azp": "the-system"}))
+	})
+
+	for name, c := range map[string]struct{ schema, want string }{
+		"everywhere needs the claim it is about": {
+			`type Query { all: [DiscoveredWorkspace] @discovery(everywhere: ["the-system"], query: "query { queryWorkspace { name title members { status } } }") }`,
+			"give both"},
+		"a claim alone says nobody": {
+			`type Query { all: [DiscoveredWorkspace] @discovery(claim: "azp", query: "query { queryWorkspace { name title members { status } } }") }`,
+			"give both"},
+		"an empty list says nobody": {
+			`type Query { all: [DiscoveredWorkspace] @discovery(claim: "azp", everywhere: [], query: "query { queryWorkspace { name title members { status } } }") }`,
+			"give both"},
+		"an empty value would admit a token without the claim": {
+			`type Query { all: [DiscoveredWorkspace] @discovery(claim: "azp", everywhere: ["the-system", ""], query: "query { queryWorkspace { name title members { status } } }") }`,
+			"an empty value"},
+		"it is still a query of a tenant's records": {
+			`type Query { all: [DiscoveredWorkspace] @discovery(claim: "azp", everywhere: ["the-system"], query: "query { queryApp { slug } }") }`,
+			"is in the control plane"},
+		"it still produces all of its answer": {
+			`type Query { all: [DiscoveredWorkspace] @discovery(claim: "azp", everywhere: ["the-system"], query: "query { queryWorkspace { name } }") }`,
+			"does not produce DiscoveredWorkspace.title"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(c.schema)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), c.want)
+		})
+	}
+
 	t.Run("only a field of Query declares one", func(t *testing.T) {
 		_, err := load(`type Other { id: ID! x: String @discovery(query: "query { queryWorkspace { name } }") }`)
 		require.Error(t, err)

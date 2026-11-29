@@ -63,6 +63,9 @@ type DiscoveredWorkspace @remote { name: String! title: String owner: Discovered
 type DiscoveredMember @remote { email: String status: String role: String }
 type DiscoveredInvitation @remote { email: String status: String inWorkspace: DiscoveredWorkspaceName }
 type DiscoveredWorkspaceName @remote { name: String title: String }
+# What one of the deployment's own clients reads of every workspace: a job that goes over
+# all of them, such as a billing run. It is in no workspace, so it is not found anywhere.
+type SystemWorkspace @remote { name: String! title: String owner: DiscoveredMember }
 
 type Query {
   discoverWorkspaces: [DiscoveredWorkspace] @discovery(query: """
@@ -80,6 +83,8 @@ type Query {
         inWorkspace { name title }
       }
     }""")
+  allWorkspaces: [SystemWorkspace] @discovery(claim: "azp", everywhere: ["the-system"], query: """
+    query { queryWorkspace { name title owner { email status role } } }""")
 }
 
 # Dgraph.Authorization {"VerificationKey":"%s","Header":"%s","Algo":"HS256","Namespace":"%s","Audience":["%s"]}
@@ -96,9 +101,11 @@ LIST = ('{ queryWorkspace { name title owner { email } members(filter: {email: {
 INVITES = '{ queryMember(filter: {status: {eq: "INVITED"}}) { email status inWorkspace { name title } } }'
 
 
-def token(ws, who):
+def token(ws, who, azp=None):
     """A token of who for the workspace ws (or "*", or None for no claim at all)."""
     claims = {"sub": "id-" + who, "email": who + "@example.test"}
+    if azp:
+        claims["azp"] = azp
     if ws is not None:
         claims["ws"] = ws
     return R.token(None, sub="id-" + who, extra={R.CLAIMS_NS: claims})
@@ -164,6 +171,26 @@ def run(label, flags):
         print("    ann, naming acme: %s" % ("the same as with none named" if d == ask(c, token("*", "ann"), DECLARED)[0] else short(d, 400)))
         d, _ = ask(c, token("*", "ann"), '{ a: discoverWorkspaces { n: name __typename } }')
         print("    ann, taking only the name, under another name: %s" % short(d))
+
+        print("\n  the query declared for the system client, run in every workspace:")
+        ALL = "{ allWorkspaces { name owner { email } } }"
+        system = token("*", "a-job", azp="the-system")
+        d, cold = ask(c, system, ALL)
+        _, warm = ask(c, system, ALL)
+        rows = d.get("allWorkspaces") if isinstance(d, dict) else d
+        print("    the system client, naming no workspace: %s" % (short(rows) if not isinstance(rows, list) else
+              "%d workspaces: %s" % (len(rows), short(sorted(rows, key=lambda w: w["name"]), 260))))
+        print("      first time %.0f ms, again %.0f ms, over %d workspaces" % (cold, warm, len(PEOPLE) + EMPTY))
+        d, _ = ask(c, token("acme", "a-job", azp="the-system"), ALL)
+        print("    the system client, naming acme: %s" % ("the same" if (d.get("allWorkspaces") if isinstance(d, dict) else d) == rows else short(d, 300)))
+        for label, tok in (("ann, a person in two workspaces", token("*", "ann")),
+                           ("ann, from inside acme", token("acme", "ann")),
+                           ("another client, the web app's", token("*", "a-job", azp="web-app")),
+                           ("a person whose email is the system client's name", token("*", "the-system"))):
+            d, _ = ask(c, tok, ALL)
+            print("    %s: %s" % (label, short(d)))
+        d, _ = ask(c, system, "{ queryWorkspace { name } }")
+        print("    the system client's ordinary read of workspaces, naming none: %s" % short(d))
 
         d, _ = ask(c, token("*", "ann"), '{ a: getWorkspace(name: "globex") { name title } b: getWorkspace(name: "initech") { name } }')
         print("\n  ann asks for globex and for initech by name, naming no workspace: %s" % short(d))

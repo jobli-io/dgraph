@@ -2152,6 +2152,26 @@ func discoveryDirectiveValidation(sch *ast.Schema, typ *ast.Definition, field *a
 			"Type %s; Field %s: @discovery needs the query to run in each tenant the caller is found in.",
 			typ.Name, field.Name)}
 	}
+	// claim and everywhere go together: who the query is run in every tenant for
+	claim, everywhere := dir.Arguments.ForName("claim"), dir.Arguments.ForName("everywhere")
+	if claim == nil && everywhere == nil {
+		return nil
+	}
+	if claim == nil || claim.Value == nil || strings.TrimSpace(claim.Value.Raw) == "" ||
+		everywhere == nil || everywhere.Value == nil || len(everywhere.Value.Children) == 0 {
+		return gqlerror.List{gqlerror.ErrorPosf(dir.Position,
+			"Type %s; Field %s: @discovery(claim: ..., everywhere: [...]) runs the query in every tenant for a caller "+
+				"whose claim is one of the values listed: give both, the claim's name and at least one value.",
+			typ.Name, field.Name)}
+	}
+	for _, v := range everywhere.Value.Children {
+		if v.Value == nil || strings.TrimSpace(v.Value.Raw) == "" {
+			return gqlerror.List{gqlerror.ErrorPosf(dir.Position,
+				"Type %s; Field %s: @discovery(everywhere: [...]) lists the values of the claim %s it is run for: "+
+					"an empty value would let in a caller whose token has no such claim.",
+				typ.Name, field.Name, claim.Value.Raw)}
+		}
+	}
 	return nil
 }
 

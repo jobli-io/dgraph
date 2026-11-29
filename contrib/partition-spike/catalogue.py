@@ -375,6 +375,26 @@ type DiscoveredInvitingWorkspacePhoto @remote {
     imageSmall: String
 }
 
+"""
+A workspace as one of Jobli's own services sees it when it goes over all of them (the
+scheduler's reconcile, billing's meter sync). Answer of the discovery query
+discoverAllWorkspaces. What a service needs of one workspace beyond this it asks of that
+workspace, by name.
+"""
+type SystemWorkspace @remote {
+    id: ID!
+    name: String!
+    displayName: String
+    hasBillingAccount: SystemWorkspaceBillingAccount
+}
+
+type SystemWorkspaceBillingAccount @remote {
+    id: ID!
+    xId: String
+    tier: String
+    subscriptionId: String
+}
+
 '''
 
 DISCOVERY_QUERIES = '''    """
@@ -431,6 +451,22 @@ DISCOVERY_QUERIES = '''    """
                         createdBy { id email displayName }
                     }
                 }
+            }
+        }
+    """)
+
+    """
+    Every workspace that is not deleted, for Jobli's own services: the system client and
+    nobody else. It is run in every workspace, because a service is a member of none.
+    Anyone else is answered with an empty list.
+    """
+    discoverAllWorkspaces: [SystemWorkspace] @discovery(claim: "azp", everywhere: ["jobli-system"], query: """
+        query {
+            queryWorkspace(filter: { and: { deleted: false } }) {
+                id
+                name
+                displayName
+                hasBillingAccount { id xId tier subscriptionId }
             }
         }
     """)

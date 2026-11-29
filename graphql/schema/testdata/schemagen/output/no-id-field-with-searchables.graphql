@@ -249,7 +249,7 @@ directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
 directive @foundBy(claim: String!) on FIELD_DEFINITION
-directive @discovery(query: String!) on FIELD_DEFINITION
+directive @discovery(query: String!, claim: String, everywhere: [String!]) on FIELD_DEFINITION
 directive @oldValue(fields: [String!], first: Int, sort: String) on FIELD_DEFINITION
 directive @withSubscription on OBJECT | INTERFACE | FIELD_DEFINITION
 directive @secret(field: String!, pred: String) on OBJECT | INTERFACE

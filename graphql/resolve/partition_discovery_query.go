@@ -12,6 +12,7 @@ import (
 
 	"github.com/pkg/errors"
 
+	"github.com/dgraph-io/dgraph/v25/edgraph"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
 	"github.com/dgraph-io/dgraph/v25/x"
 )
@@ -25,6 +26,11 @@ import (
 // applied, because the query is itself what the schema's author allows, and the
 // schema load has checked that it returns nothing of a tenant the caller is not in.
 // What comes back is cut to the fields the caller selected of the declared answer.
+//
+// A query declared with `everywhere` is not run where its caller is found but in every
+// tenant, and only for a caller whose token carries the claim its declaration names
+// with one of the values it lists: a job of the deployment's own that goes over all of
+// them. Anyone else is answered with nothing.
 //
 // Where the caller is found does not depend on the tenant the request names: the
 // answer is the same from inside a tenant as from outside any. Where every tenant
@@ -76,12 +82,29 @@ func (dr *declaredDiscoveryResolver) Resolve(ctx context.Context, q schema.Query
 	}
 	declared := op.Queries()[0]
 
+	if dq.RunsEverywhere() && !dq.Admits(claims.AuthVariables) {
+		// a query for the deployment's own clients, and this caller is not one of them
+		return empty()
+	}
+
 	ns, err := x.ExtractNamespace(ctx)
 	if err != nil {
 		return EmptyResult(q, err)
 	}
 	places := []uint64{ns}
-	if x.PartitionNamespacesEnabled() {
+	switch {
+	case !x.PartitionNamespacesEnabled():
+		// every tenant shares the one namespace
+	case dq.RunsEverywhere():
+		entries, err := edgraph.RegisteredNamespaces(ctx)
+		if err != nil {
+			return EmptyResult(q, schema.GQLWrapf(err, "could not list the tenants"))
+		}
+		places = []uint64{x.RootNamespace}
+		for _, e := range entries {
+			places = append(places, e.Id)
+		}
+	default:
 		found, err := discoveryPlaces(ctx, sch, claims.AuthVariables)
 		if err != nil {
 			return EmptyResult(q, schema.GQLWrapf(err, "could not find the tenants the caller is in"))
@@ -90,10 +113,13 @@ func (dr *declaredDiscoveryResolver) Resolve(ctx context.Context, q schema.Query
 	}
 	answers := make([]*Resolved, len(places))
 	var wg sync.WaitGroup
+	// a query run in every tenant has as many places as there are tenants: a few at a time
+	slots := make(chan struct{}, 32)
 	for i, at := range places {
 		wg.Add(1)
+		slots <- struct{}{}
 		go func(i int, at uint64) {
-			defer wg.Done()
+			defer func() { <-slots; wg.Done() }()
 			in := context.WithValue(x.AttachNamespace(x.AttachDiscovery(ctx, false), at), declaredReadKey{}, true)
 			answers[i] = dr.inner.Resolve(in, declared)
 		}(i, at)

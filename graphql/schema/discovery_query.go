@@ -34,6 +34,16 @@ import (
 // as they are not applied inside a rule. A caller chooses which of the fields of
 // the declared answer to take, and nothing else.
 //
+// A query for the deployment's own clients is declared with who it is for:
+//
+//	allWorkspaces: [SystemWorkspace] @discovery(claim: "azp", everywhere: ["the-system"],
+//	  query: "query { queryWorkspace { name } }")
+//
+// It is run in every tenant, for a caller whose token carries that claim with one of
+// the values listed, and answers nobody else. It is what a job that goes over every
+// tenant asks (a billing run, a reconcile): such a caller is in no tenant, so there is
+// nothing to anchor the query to. The values are the schema author's, as a rule's are.
+//
 // Checked when the schema is loaded:
 //
 //   - it is one query of the records of one stored type, in the tenant plane
@@ -42,7 +52,8 @@ import (
 //   - it is anchored: somewhere it requires a record whose @foundBy field equals the
 //     claim that field is found by, so it returns nothing of a tenant the caller is
 //     not in. The requirement is a filter on the query itself, or on a selection
-//     that @cascade makes required
+//     that @cascade makes required. A query declared with `everywhere` is not asked
+//     this: it says outright which callers it is for
 //   - it produces every field of the type its field of Query returns, a @remote type
 
 // DiscoveryQuery is a query declared with @discovery.
@@ -56,6 +67,35 @@ type DiscoveryQuery struct {
 	Root string
 	// Returns is the name of the type its field of Query returns a list of.
 	Returns string
+	// EverywhereClaim and Everywhere say, of a query run in every tenant, which claim
+	// of the caller's token admits to it and with which values. Both are empty for a
+	// query run where its caller is found.
+	EverywhereClaim string
+	Everywhere      []string
+}
+
+// RunsEverywhere reports whether the query is run in every tenant, for the callers
+// its declaration lists.
+func (dq *DiscoveryQuery) RunsEverywhere() bool {
+	return dq != nil && dq.EverywhereClaim != ""
+}
+
+// Admits reports whether a caller with these verified claims is one a query run in
+// every tenant is for. A claim that is absent, empty or not a string admits nobody.
+func (dq *DiscoveryQuery) Admits(claims map[string]interface{}) bool {
+	if !dq.RunsEverywhere() {
+		return false
+	}
+	held, ok := claims[dq.EverywhereClaim].(string)
+	if !ok || held == "" {
+		return false
+	}
+	for _, v := range dq.Everywhere {
+		if v == held {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *schema) DiscoveryQuery(name string) *DiscoveryQuery {
@@ -144,7 +184,17 @@ func parseDiscoveryQuery(sch *schema, fld *ast.FieldDefinition, dir *ast.Directi
 	sort.Strings(dq.Args)
 	sort.Strings(dq.Claims)
 
-	if !anchored(sch.schema, of, root, false, dq.Claims) {
+	if claim := dir.Arguments.ForName("claim"); claim != nil && claim.Value != nil {
+		dq.EverywhereClaim = strings.TrimSpace(claim.Value.Raw)
+		if list := dir.Arguments.ForName("everywhere"); list != nil && list.Value != nil {
+			for _, v := range list.Value.Children {
+				if v.Value != nil {
+					dq.Everywhere = append(dq.Everywhere, v.Value.Raw)
+				}
+			}
+		}
+	}
+	if !dq.RunsEverywhere() && !anchored(sch.schema, of, root, false, dq.Claims) {
 		return nil, gqlerror.Errorf("it is not anchored to the caller: it must require a record whose @foundBy field equals the claim " +
 			"that field is found by ({ field: { eq: $claim } }), in its own filter or in the filter of a selection @cascade requires")
 	}
