@@ -123,6 +123,10 @@ class Stack:
     def __init__(self, arm):
         self.arm = arm
         self.src, self.flags, self.as_caller = ARMS[arm]
+        if os.environ.get("SPIKE_DISCOVERY"):
+            # declared: a read of a workspace's records by a request that names none is
+            # refused, and only the schema's @discovery queries reach the workspaces
+            self.flags = self.flags.replace("partition-discovery=true", "partition-discovery=%s" % os.environ["SPIKE_DISCOVERY"])
         self.c = self.tap = None
 
     def __enter__(self):

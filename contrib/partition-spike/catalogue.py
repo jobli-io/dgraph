@@ -402,12 +402,14 @@ DISCOVERY_QUERIES = '''    """
     """)
 
     """
-    The invitations sent to the caller's email, each with the workspace it is from: all
-    of them, those that expire after a time, or the ones with the given IDs.
+    The invitations sent to the caller's email that are pending or accepted, each with
+    the workspace it is from: all of them, those that expire after a time, or the ones
+    with the given IDs. The status condition is the one UserInvitation's own query rule
+    asks of the person invited: this query is run in place of that rule, so it carries it.
     """
     discoverInvitations(id: [ID!], expiry: DateTime): [DiscoveredInvitation] @discovery(query: """
         query ($email: String!, $id: [ID!], $expiry: DateTime) {
-            queryUserInvitation(filter: { id: $id, expiry: { gt: $expiry } }) @cascade(fields: ["id", "forUser"]) {
+            queryUserInvitation(filter: { id: $id, expiry: { gt: $expiry }, status: { in: [PENDING, ACCEPTED] } }) @cascade(fields: ["id", "forUser"]) {
                 id
                 status
                 deleted

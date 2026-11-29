@@ -13,6 +13,7 @@ import (
 
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
 	"github.com/dgraph-io/dgraph/v25/graphql/test"
+	"github.com/dgraph-io/dgraph/v25/x"
 )
 
 const discoverySchema = `
@@ -105,4 +106,40 @@ func TestADeclaredAnswerIsCutToWhatTheCallerSelected(t *testing.T) {
 	// the caller's fields, under the caller's names, in the caller's order; nothing else
 	require.Equal(t, `[{"__typename":"DiscoveredWorkspace","who":[{"email":"a@x.test"}],"name":"acme"},`+
 		`{"__typename":"DiscoveredWorkspace","who":[],"name":"globex"}]`, string(got))
+}
+
+func TestADeclaredQuerysErrorsAreThoseOfWhatTheCallerSelected(t *testing.T) {
+	q := discoveryQueries(t, `{ mine: discoverWorkspaces { who: members { email } name } }`)[0]
+	var rows interface{}
+	require.NoError(t, json.Unmarshal([]byte(`[
+		{"name":"acme","title":null,"members":[]},
+		{"name":"globex","members":[{"id":null,"email":null}]},
+		null]`), &rows))
+
+	require.NoError(t, errorsOfSelected(nil, q, rows))
+	got := errorsOfSelected(x.GqlErrorList{
+		// a field the caller selected, under another name
+		{Message: "bad email", Path: []interface{}{"queryWorkspace", 1, "members", 0, "email"},
+			Locations: []x.Location{{Line: 4, Column: 9}}},
+		// fields the declared query reads and this caller did not select, in records
+		// that are in the answer
+		{Message: "bad id", Path: []interface{}{"queryWorkspace", 1, "members", 0, "id"}},
+		{Message: "bad title", Path: []interface{}{"queryWorkspace", 0, "title"}},
+		// the same, where the fault took the record with it: the caller has a hole to explain
+		{Message: "title is required", Path: []interface{}{"queryWorkspace", 2, "title"}},
+		// not about a field: always the caller's to know
+		{Message: "the namespace could not be read"},
+	}, q, rows)
+	list := schema.AsGQLErrors(got)
+	require.Len(t, list, 3)
+	require.Equal(t, "bad email", list[0].Message)
+	require.Equal(t, []interface{}{"mine", 1, "who", 0, "email"}, list[0].Path)
+	require.Empty(t, list[0].Locations)
+	require.Equal(t, "title is required", list[1].Message)
+	require.Equal(t, []interface{}{"mine", 2}, list[1].Path)
+	require.Equal(t, "the namespace could not be read", list[2].Message)
+
+	// nothing left to report is no error at all
+	require.NoError(t, errorsOfSelected(x.GqlErrorList{
+		{Message: "bad title", Path: []interface{}{"queryWorkspace", 0, "title"}}}, q, rows))
 }

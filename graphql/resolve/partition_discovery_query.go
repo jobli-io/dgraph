@@ -112,6 +112,7 @@ func (dr *declaredDiscoveryResolver) Resolve(ctx context.Context, q schema.Query
 		out.Err = schema.AppendGQLErrs(out.Err, schema.GQLWrapf(err, "could not read the answer of %s", q.Name()))
 		return out
 	}
+	out.Err = errorsOfSelected(joined.Err, q, rows)
 	shaped, err := json.Marshal(selectedFields{{q.ResponseName(), takeSelected(rows, q.SelectionSet(), dq.Returns)}})
 	if err != nil {
 		out.Err = schema.AppendGQLErrs(out.Err, err)
@@ -148,6 +149,94 @@ func takeSelected(v interface{}, selected []schema.Field, typeName string) inter
 	default:
 		return v
 	}
+}
+
+// errorsOfSelected keeps, of the errors the declared query met, those about what the
+// caller selected, and says where they are in the caller's own terms. rows is what the
+// declared query answered.
+//
+// The declared query reads every field of the declared answer, whatever the caller
+// selected of it. A value it could not read in a field the caller did not ask for
+// (one record's status that the schema's enum no longer has, say) is nothing to this
+// caller: reported, it would fail a request whose own answer is whole. It is dropped
+// only where the record that holds the field is in the answer: if the fault took the
+// record with it, the caller is told, at the place the record would have been. An
+// error with no path is always kept.
+func errorsOfSelected(err error, q schema.Query, rows interface{}) error {
+	if err == nil {
+		return nil
+	}
+	var kept x.GqlErrorList
+	for _, e := range schema.AsGQLErrors(err) {
+		if e == nil {
+			continue
+		}
+		if len(e.Path) == 0 {
+			kept = append(kept, e)
+			continue
+		}
+		// the first step is the declared query's own name: the caller's field stands for it
+		path, selected, at, drop := []interface{}{q.ResponseName()}, q.SelectionSet(), rows, false
+		for _, step := range e.Path[1:] {
+			name, isField := step.(string)
+			if !isField {
+				path = append(path, step) // a place in a list
+				at = elementAt(at, step)
+				continue
+			}
+			var field schema.Field
+			for _, f := range selected {
+				if f.Name() == name {
+					field = f
+					break
+				}
+			}
+			if field == nil {
+				// not selected: nothing to the caller, unless the record went with it
+				drop = at != nil
+				break
+			}
+			path, selected = append(path, field.ResponseName()), field.SelectionSet()
+			if obj, ok := at.(map[string]interface{}); ok {
+				at = obj[name]
+			} else {
+				at = nil
+			}
+		}
+		if drop {
+			continue
+		}
+		mine := *e
+		mine.Path = path
+		// a place in the declared query's text is no place in the caller's request
+		mine.Locations = nil
+		kept = append(kept, &mine)
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
+}
+
+// elementAt returns the element of a list at the place an error's path names, or nil.
+func elementAt(v interface{}, step interface{}) interface{} {
+	list, ok := v.([]interface{})
+	if !ok {
+		return nil
+	}
+	i := -1
+	switch n := step.(type) {
+	case int:
+		i = n
+	case int64:
+		i = int(n)
+	case float64:
+		i = int(n)
+	}
+	if i < 0 || i >= len(list) {
+		return nil
+	}
+	return list[i]
 }
 
 // selectedFields is an object written with its fields in the order they were selected.
