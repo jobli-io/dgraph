@@ -31,6 +31,9 @@
                       use with no network: it does not verify the identity token.
 
   python3 web_stack.py up       # until Ctrl-C. What is made while it is up is kept.
+  SPIKE_DISCOVERY=declared python3 web_stack.py up
+                                # only the schema's @discovery queries answer a request that
+                                # names no workspace: run the web app with GRAPHQL_DISCOVERY=declared
   python3 web_stack.py reset    # throws the playground away; the next `up` copies it again
 
 With it up, in another terminal (the web app's .env.local is not touched):
@@ -60,7 +63,8 @@ HOME = os.path.join(ROOT, "run", NAME)
 SOURCE = os.path.join(ROOT, "run", "rj")
 CLOSED = not os.environ.get("SPIKE_OPEN")
 FLAGS = (T.TARGET + (T.DOOR + T.SERVICES if CLOSED else "")
-         + "; partition-new-predicates=true; partition-discovery=open; partition-discovery-ttl=5s")
+         + "; partition-new-predicates=true; partition-discovery=%s; partition-discovery-ttl=5s"
+         % os.environ.get("SPIKE_DISCOVERY", "open"))
 SERVICE = "svc-lambda"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-new", 8094
 AGENTS, AGENTS_PORT = "jobli-agents-new", 8010

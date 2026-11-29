@@ -256,8 +256,11 @@ def frontend(gateway):
             return None, "http %s %s" % (e.code, e.read()[:120])
         return (r.get("data") or {}), "; ".join(e.get("message", "")[:140] for e in r.get("errors") or [])
 
-    BY_EMAIL = P.app_query("api/workspace.ts", "QUERY_WORKSPACE_BY_EMAIL")
-    INVITES = P.app_query("api/userInvitation.ts", "QUERY_USER_INVITATION")
+    # Where only the declared queries reach the workspaces, the web app is built with
+    # GRAPHQL_DISCOVERY=declared and asks its declared documents (api/discovery.ts)
+    only = os.environ.get("SPIKE_DISCOVERY") == "declared"
+    BY_EMAIL = P.app_query("api/discovery.ts", "DISCOVER_WORKSPACES") if only else P.app_query("api/workspace.ts", "QUERY_WORKSPACE_BY_EMAIL")
+    INVITES = P.app_query("api/discovery.ts", "DISCOVER_INVITATIONS") if only else P.app_query("api/userInvitation.ts", "QUERY_USER_INVITATION")
     # the same fields, asked of the query the schema declares for a caller with no workspace
     MINE = ("{ data: discoverWorkspaces { deleted id name displayName hasPhoto { id image imageSmall } ownedBy { id email } "
             "hasUser { id email status hasIAMBinding { forRole { id name } } } } }")
@@ -292,7 +295,7 @@ def frontend(gateway):
         "message": "", "expiry": expiry}]})
     out["the owner invites a person to test"] = err or json.dumps(d)
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "QUERY_USER_INVITATION"), {"email": [invited], "expiry": now})
+    d, err = ask(ik, "*", INVITES, {"email": [invited], "expiry": now})
     found = (d or {}).get("data") or []
     brief = lambda rows: json.dumps(sorted(
         (i.get("status"), ((i.get("forUser") or {}).get("inWorkspace") or {}).get("name")) for i in rows))
@@ -310,8 +313,12 @@ def frontend(gateway):
         d, err = ask(ok, "*", "query($expiry: DateTime) { data: discoverInvitations(expiry: $expiry) %s }" % fields, {"expiry": now})
         out["... asked by the owner, who is not the one invited"] = err or brief((d or {}).get("data") or [])
     if inv:
-        d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "GET_USER_INVITATION"), {"id": inv})
-        g = (d or {}).get("getUserInvitation") or {}
+        if only:
+            d, err = ask(ik, "*", P.app_query("api/discovery.ts", "DISCOVER_INVITATION_BY_ID"), {"id": [inv]})
+            g = ((d or {}).get("data") or [None])[0] or {}
+        else:
+            d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "GET_USER_INVITATION"), {"id": inv})
+            g = (d or {}).get("getUserInvitation") or {}
         out["the invitation by its ID, as the verification page asks"] = err or json.dumps(
             [g.get("status"), ((g.get("forUser") or {}).get("inWorkspace") or {}).get("name")])
         d, err = ask(ik, "*", P.app_query("api/userInvitation.ts", "ANSWER_USER_INVITATION"), {"invitationId": inv, "accept": True})
@@ -367,7 +374,9 @@ def run(arm, extra):
         proc.wait()
         log.close()
         front = {}
-        if tag == arm and not REAL:
+        # after a whole run; SPIKE_FRONT=1 asks for it after a filtered one too (the filter
+        # has to make the workspace test: add_workspace_-_should_pass_with_valid_user)
+        if (tag == arm or os.environ.get("SPIKE_FRONT")) and not REAL:
             try:
                 front = frontend(s.gateway)
             except Exception as e:                       # the suite's result stands without it
