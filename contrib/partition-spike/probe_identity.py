@@ -206,6 +206,28 @@ def door_follows_writes(c):
     print("  ann, throughout:                             %s" % short(call(c, "/graphql", Q, headers=ann), 70))
 
 
+def peers(c, secret):
+    """What one alpha tells another about subscriptions is signed with the cluster's secret."""
+    import hashlib
+    import hmac
+    print("\n\na message between alphas (/admin/subscription/invalidate)")
+    body = json.dumps({"namespace": 1, "types": ["Note"]})
+
+    def post(headers):
+        req = urllib.request.Request(c.alpha_http(0) + "/admin/subscription/invalidate", data=body.encode(), method="POST",
+                                     headers=dict({"Content-Type": "application/json"}, **headers))
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return "%d %s" % (r.status, r.read()[:60].decode())
+        except urllib.error.HTTPError as e:
+            return "REFUSED: %d %s" % (e.code, e.read()[:70].decode().strip())
+    good = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    print("  with no signature:                           %s" % post({}))
+    print("  with a signature under another secret:       %s" % post(
+        {"X-Dgraph-Peer-Signature": hmac.new(b"another-secret", body.encode(), hashlib.sha256).hexdigest()}))
+    print("  signed with the cluster's secret:            %s" % post({"X-Dgraph-Peer-Signature": good}))
+
+
 def main():
     secret, audit = os.path.join(ROOT, "run", "id-secret"), os.path.join(ROOT, "run", "id-audit")
     open(secret, "w").write("0123456789abcdef0123456789abcdef")
@@ -275,6 +297,7 @@ def main():
 
         system(c, groot, alice)
         door_follows_writes(c)
+        peers(c, open(secret).read())
     finally:
         c.stop()
     print("\nthe audit log, by caller:")

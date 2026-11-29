@@ -219,8 +219,19 @@ func memoryLimitGetHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func adminSubscriptionInvalidateHandler(w http.ResponseWriter, r *http.Request) {
+	// SPIKE: a message between the alphas of a cluster. Where the cluster has an ACL
+	// secret it is taken only when signed with it (subscription/peer_auth.go).
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !subscription.VerifyPeerMessage(body, r.Header.Get(subscription.PeerSignatureHeader)) {
+		http.Error(w, "not a message from an alpha of this cluster", http.StatusUnauthorized)
+		return
+	}
 	var msg subscription.InvalidationMessage
-	if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+	if err := json.Unmarshal(body, &msg); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

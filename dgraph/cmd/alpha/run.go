@@ -757,6 +757,8 @@ func run() {
 		opts.AclJwtAlg = keys.AclJwtAlg
 		opts.AclSecretKey = keys.AclSecretKey
 		opts.AclSecretKeyBytes = keys.AclSecretKeyBytes
+		// the alphas of the cluster sign what they tell one another with it
+		subscription.SetPeerSecret(func() []byte { return []byte(worker.Config.AclSecretKeyBytes) })
 		opts.AccessJwtTtl = keys.AclAccessTtl
 		opts.RefreshJwtTtl = keys.AclRefreshTtl
 		glog.Info("ACL secret key loaded successfully.")

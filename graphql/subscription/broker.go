@@ -274,6 +274,9 @@ func (n *NativeClusterBroker) broadcastToPeers(msg *InvalidationMessage) {
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if sig := SignPeerMessage(payload); sig != "" {
+			req.Header.Set(PeerSignatureHeader, sig)
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {
