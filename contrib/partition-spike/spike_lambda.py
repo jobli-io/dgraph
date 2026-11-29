@@ -32,6 +32,8 @@ WORK = os.path.join(P.ROOT, "run", "lambda-full")
 IMAGE = "dgraph/dgraph-lambda:latest"
 NAME = "spike-lambda" + ("-%d" % P.SLOT if P.SLOT else "")
 TAP_PORT, SINK_PORT = 8788 + 10 * P.SLOT, 8789 + 10 * P.SLOT
+# The container's own port on this host. The alpha does not call it: see Front.
+DOCKER_PORT = P.LAMBDA_PORT + 1
 # the value graph/docker-compose.yml gives the dev lambda
 TOKEN_KEY = "0123456789abcdef" * 4
 
@@ -48,6 +50,59 @@ class Listener(http.server.ThreadingHTTPServer):
     are still there with it, so it is not the cause, or not the only one.)"""
     request_queue_size = 512
     daemon_threads = True
+
+
+class Front:
+    """What the alpha calls in place of the container's published port.
+
+    The alpha runs on this host and lambda in a container, so a call crosses Docker
+    Desktop's port forwarding. The alpha keeps its connections to lambda open between
+    calls, as any HTTP client does; a connection left idle across that forwarding can be
+    dropped on the far side without this side being told, and the next call written into
+    it is never answered: the alpha waits out its whole time limit (60 s), which is the
+    stall the end-to-end runs kept hitting. Where the alpha and lambda are both containers
+    on one network, as in the dev stack and in production, there is no such hop.
+
+    This listens on the port the alpha calls and passes each call on over a connection
+    of its own, opened for it and closed after it, so nothing idle ever crosses the hop."""
+    server = None
+
+    @classmethod
+    def start(cls):
+        if cls.server:
+            return
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def pass_on(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                headers = {k: v for k, v in self.headers.items()
+                           if k.lower() not in ("host", "content-length", "connection", "keep-alive", "transfer-encoding")}
+                headers["Connection"] = "close"
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", DOCKER_PORT, timeout=300)
+                    conn.request(self.command, self.path, body or None, headers)
+                    resp = conn.getresponse()
+                    raw, status, ctype = resp.read(), resp.status, resp.getheader("Content-Type") or "application/json"
+                    conn.close()
+                except OSError as e:
+                    raw, status, ctype = json.dumps({"error": "lambda front: %s" % e}).encode(), 502, "application/json"
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_POST = do_GET = pass_on
+
+            def log_message(self, *args):
+                pass
+
+        cls.server = Listener(("127.0.0.1", P.LAMBDA_PORT), Handler)
+        cls.server.daemon_threads = True
+        cls.server.handle_error = lambda request, client_address: None
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
 
 def build(src=None, work=None):
@@ -111,6 +166,10 @@ class Tap:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(raw)))
+                # one call, one connection: lambda calls from inside the container, across the
+                # same forwarding the Front is there for
+                self.send_header("Connection", "close")
+                self.close_connection = True
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -134,6 +193,8 @@ class Tap:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(out)))
+                self.send_header("Connection", "close")
+                self.close_connection = True
                 self.end_headers()
                 self.wfile.write(out)
 
@@ -173,17 +234,22 @@ def start(bundle, as_caller, notify=True, real=None):
     gateway: the name servers the machine has, no backend given (as there), and the
     automation service at the address given as real."""
     stop()
+    Front.start()
     env = {"DGRAPH_URL": "http://host.docker.internal:%d" % TAP_PORT, "NODE_ENV": "development",
            "LAMBDA_DQL_AS_CALLER": "true" if as_caller else "false", "TOKEN_ENCRYPTION_KEY": TOKEN_KEY,
            # with its DQL as the caller, lambda is in the target state: a workspace it makes gets its partition
            "LAMBDA_PARTITIONS": "true" if as_caller else "false"}
     if real:
         env.update(AUTOMATION_SERVICE_URL=real)
+        # Workflow compliance is checked for the clients people use, by a list lambda is given.
+        # The suite's scenarios make their placements as its own client, so a stack the suite
+        # is run against names that client too (the default list, and integration-test).
+        env.update(COMPLIANCE_INTERACTIVE_CLIENTS="jobli-web,jobli-mobile,jobli-mobile-android,jobli-gmail,gmail-plugin,integration-test")
     elif notify:
         env.update(NOTIFY_ENABLED="true", BACKEND_API="http://host.docker.internal:%d" % SINK_PORT, BACKEND_API_KEY="spike")
         # the gateway's own API (OAuth clients of apps) is the same sink: nothing of the gateway is reached
         env.update(GATEWAY_INTERNAL="http://host.docker.internal:%d" % SINK_PORT, GATEWAY_INTERNAL_ADMIN_KEY="spike")
-    cmd = ["docker", "run", "-d", "--name", NAME, "-p", "127.0.0.1:%d:8686" % P.LAMBDA_PORT,
+    cmd = ["docker", "run", "-d", "--name", NAME, "-p", "127.0.0.1:%d:8686" % DOCKER_PORT,
            "--add-host", "host.docker.internal:host-gateway"]
     if not real:
         # No name server answers there, which is the point: nothing outside is reached. A
@@ -199,7 +265,7 @@ def start(bundle, as_caller, notify=True, real=None):
     end = time.time() + 120
     while time.time() < end:
         try:
-            req = urllib.request.Request("http://127.0.0.1:%d/graphql-worker" % P.LAMBDA_PORT, method="POST",
+            req = urllib.request.Request("http://127.0.0.1:%d/graphql-worker" % DOCKER_PORT, method="POST",
                                          data=b'{"resolver": "Spike.none"}', headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=10).read()
             return

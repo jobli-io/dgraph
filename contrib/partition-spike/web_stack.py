@@ -14,8 +14,9 @@
   lambda              Jobli's whole bundle of this checkout, its DQL as the caller, making a
                       partition for a new workspace. It runs as graph/docker-compose.yml runs
                       the dev lambda: the machine's network, and no backend configured.
-  automation          a copy of the dev automation service that reaches this database (through
-                      the dev gateway, rewritten to /new/graphql), on :8094
+  automation, agents  copies of the dev automation and agents services that reach this database
+                      (through the dev gateway, rewritten to /new/graphql), on :8094 and :8010.
+                      The agents service only with SPIKE_AGENTS=1: it is heavy (see WITH_AGENTS).
   the gateway         the dev gateway, by X-Rewrite-Target https://jobli.au.ngrok.io/new/graphql
                       (graph/docker-compose.partition.yml). A stand-in is also up on :8790 for
                       use with no network: it does not verify the identity token.
@@ -49,6 +50,11 @@ HOME = os.path.join(ROOT, "run", NAME)
 SOURCE = os.path.join(ROOT, "run", "rj")
 FLAGS = T.TARGET + "; partition-new-predicates=true; partition-discovery=open; partition-discovery-ttl=5s"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-new", 8094
+AGENTS, AGENTS_PORT = "jobli-agents-new", 8010
+# SPIKE_AGENTS=1: also an agents service for this database. It takes about 1.3 GB of the 8 GB
+# Docker Desktop has here; with too much running, the dev alpha was killed for want of memory
+# (29 Nov). Off unless asked for: without it the assistant in the web app does not answer.
+WITH_AGENTS = bool(os.environ.get("SPIKE_AGENTS"))
 REWRITE_TARGET = "https://jobli.au.ngrok.io/new/graphql"
 
 
@@ -78,11 +84,13 @@ def main():
     copy()
     original = open(os.path.join(P.OUT, "schema_today.graphql")).read()
     fallback = K.place(dict(X.arms(original))["scope"])
-    automation = RS.start_automation(AUTOMATION, AUTOMATION_PORT, REWRITE_TARGET)
+    agents = (RS.start_agents(AGENTS, AGENTS_PORT, REWRITE_TARGET, os.path.join(P.JOBLI, "graph")) if WITH_AGENTS
+              else "http://localhost:%d" % AGENTS_PORT)
+    automation = RS.start_automation(AUTOMATION, AUTOMATION_PORT, REWRITE_TARGET, agents="http://%s:8000" % AGENTS)
     # the schema names the automation and agent services as the compose network does; this
     # alpha is on the host
     schema = open(os.path.join(P.JOBLI, "graph", ".graphql")).read().replace(
-        "http://automation:8080", automation).replace("http://agents:8000", "http://localhost:8000")
+        "http://automation:8080", automation).replace("http://agents:8000", agents)
     bundle = L.build()
     # the proof cluster's ports: what the copy holds was written for them
     c = Cluster(NAME, 700, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA], fresh=False)
@@ -120,6 +128,7 @@ def main():
     finally:
         L.stop()
         RS.stop(AUTOMATION)
+        RS.stop(AGENTS)
         if c.procs:
             c.stop()
 

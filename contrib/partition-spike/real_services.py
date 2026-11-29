@@ -54,3 +54,67 @@ def start_automation(name, port, rewrite_target, agents=None):
             time.sleep(1)
     raise SystemExit("the automation service did not answer on %s:\n%s" % (
         url, subprocess.run(["docker", "logs", "--tail", "30", name], capture_output=True, text=True).stderr[-1500:]))
+
+
+AGENTS_SOURCE = "jobli-agent-service"
+
+
+def env_file(path):
+    """The names and values of an env file (read to be passed on, never shown)."""
+    out = {}
+    try:
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+AGENTS_IMAGE = "jobli-agents:partition"      # docker build -f agents/Dockerfile -t jobli-agents:partition . (in graph/)
+
+
+def start_agents(name, port, rewrite_target, graph_dir):
+    """A copy of the dev agents service that reaches the database at rewrite_target, through
+    the gateway: its image and mounts are the running container's (so its code is this
+    checkout's graph/agents/src), its gateway credentials are those of graph/agents/.env."""
+    r = subprocess.run(["docker", "inspect", AGENTS_SOURCE], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("the dev agents service (%s) is not running: it is what a copy is made of" % AGENTS_SOURCE)
+    src = json.loads(r.stdout)[0]
+    env = dict(e.split("=", 1) for e in src["Config"]["Env"])
+    env.update(env_file(graph_dir + "/agents/.env"))
+    for gone in ("GRAPHQL_KEY",):
+        env.pop(gone, None)
+    env.update(PORT="8000", GRAPHQL_ENDPOINT="https://api.dev.jobli.io/graphql", X_REWRITE_TARGET=rewrite_target)
+    if not (env.get("JOBLI_CLIENT_ID") and env.get("JOBLI_CLIENT_SECRET") and (env.get("JOBLI_OAUTH_TOKEN_URL") or env.get("JOBLI_TOKEN_URL"))):
+        raise SystemExit("graph/agents/.env does not hold the agents service's gateway credentials "
+                         "(JOBLI_OAUTH_TOKEN_URL, JOBLI_CLIENT_ID, JOBLI_CLIENT_SECRET)")
+    stop(name)
+    cmd = ["docker", "run", "-d", "--name", name, "-p", "127.0.0.1:%d:8000" % port,
+           "--add-host", "host.docker.internal:host-gateway"]
+    for net in src["NetworkSettings"]["Networks"]:
+        cmd += ["--network", net]
+    for b in src["HostConfig"].get("Binds") or []:
+        cmd += ["-v", b]
+    for k, v in env.items():
+        cmd += ["-e", "%s=%s" % (k, v)]
+    # the dev image when this checkout's has not been built: it may be older than the source it mounts
+    have = subprocess.run(["docker", "image", "inspect", AGENTS_IMAGE], capture_output=True).returncode == 0
+    r = subprocess.run(cmd + [AGENTS_IMAGE if have else src["Config"]["Image"]], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("the agents service did not start: %s" % r.stderr[-400:])
+    url = "http://localhost:%d" % port
+    end = time.time() + 120
+    while time.time() < end:
+        try:
+            urllib.request.urlopen(url + "/", timeout=3).read()
+            return url
+        except urllib.error.HTTPError:
+            return url
+        except (urllib.error.URLError, ConnectionError, OSError):
+            time.sleep(1)
+    raise SystemExit("the agents service did not answer on %s:\n%s" % (
+        url, subprocess.run(["docker", "logs", "--tail", "30", name], capture_output=True, text=True).stderr[-1500:]))

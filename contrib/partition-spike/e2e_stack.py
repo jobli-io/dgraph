@@ -65,6 +65,14 @@ if REAL:
 REAL_GATEWAY = "https://api.dev.jobli.io"
 REAL_TARGET = "https://jobli.au.ngrok.io/e2e/graphql"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-e2e", 8093
+AGENTS, AGENTS_PORT = "jobli-agents-e2e", 8011
+# --agents: also an agents service of this stack's own. It takes about 1.3 GB, and Docker
+# Desktop here has 8 GB for everything: with two of them up, the dev alpha was killed for
+# want of memory (29 Nov). The suite's agent scenarios are skipped anyway, so it is off
+# unless asked for.
+WITH_AGENTS = "--agents" in sys.argv
+if WITH_AGENTS:
+    sys.argv.remove("--agents")
 FIREBASE_ADMIN = "authserver@adept-bastion-283602.iam.gserviceaccount.com"     # as graph/Makefile's `test`
 
 GRAPH = os.path.join(P.JOBLI, "graph")
@@ -113,10 +121,11 @@ class Stack:
         self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA])
         self.tap = L.Tap(c.alpha_http(0)).start()
         if REAL:
-            automation = RS.start_automation(AUTOMATION, AUTOMATION_PORT, REAL_TARGET)
+            agents = RS.start_agents(AGENTS, AGENTS_PORT, REAL_TARGET, GRAPH) if WITH_AGENTS else "http://localhost:%d" % AGENTS_PORT
+            automation = RS.start_automation(AUTOMATION, AUTOMATION_PORT, REAL_TARGET, agents="http://%s:8000" % AGENTS)
             # the schema names the automation and agent services as the compose network does;
             # this alpha is on the host (as `make deploy-schema` rewrites them for a deployment)
-            schema = schema.replace("http://automation:8080", automation).replace("http://agents:8000", "http://localhost:8000")
+            schema = schema.replace("http://automation:8080", automation).replace("http://agents:8000", agents)
             L.start(bundle, self.as_caller, real="http://host.docker.internal:%d" % AUTOMATION_PORT)
         else:
             L.start(bundle, self.as_caller)
@@ -147,6 +156,7 @@ class Stack:
         L.stop()
         if REAL:
             RS.stop(AUTOMATION)
+            RS.stop(AGENTS)
         if self.c:
             self.c.stop()
 
@@ -315,7 +325,9 @@ def run(arm, extra):
                 # the first thing the test says went wrong, without the trace
                 found = [l.strip() for l in text.splitlines() if "Error:" in l or "Messages:" in l or "rror" in l]
                 why[name] = " | ".join(found[:3])[:400]
-        errors = [l for l in L.logs().splitlines() if '"severity":"ERROR"' in l or "[ERROR]" in l]
+        lambda_log = L.logs()
+        open(os.path.join(RUN, "e2e-%s.lambda.log" % tag), "w").write(lambda_log)
+        errors = [l for l in lambda_log.splitlines() if '"severity":"ERROR"' in l or "[ERROR]" in l]
         json.dump({"arm": arm, "args": extra, "took": time.time() - started, "order": order, "results": results, "why": why,
                    "elapsed": elapsed, "frontend": front,
                    "lambda_errors": len(errors), "lambda_requests": len(s.tap.calls),
