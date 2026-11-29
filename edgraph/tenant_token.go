@@ -24,14 +24,22 @@ import (
 // the schema's rules decide what they see. ACL has nothing to add for them, and without
 // this it would turn every one of them away for want of an access token.
 //
-//   - In a partition: reads and writes are allowed. It is the caller's tenant.
-//   - In the root namespace: only what the GraphQL layer asks on the caller's behalf,
-//     where the rules of the shared types apply. Hand-written DQL there is refused: the
-//     root namespace holds every tenant's shared records and the registry, and DQL has
-//     no rules.
+// What they are let do is GraphQL, and nothing else:
+//
+//   - GraphQL, in their partition or (naming no tenant) in the root namespace: allowed.
+//     It is what the rules are written for.
+//   - Hand-written DQL: refused, in the root namespace and in their own partition alike.
+//     DQL has no rules. A member's token would read what the rules hide from that
+//     member, and write what they do not let them write. Nothing of the deployment's
+//     needs it: its gateway routes GraphQL only, and its own service, which does work
+//     by DQL on a caller's behalf, is an ACL user and is authorized as one (it carries
+//     the caller's token beside its own, which still decides the partition and still
+//     has to pass the door).
 //   - No capability: altering the schema, making or deleting a namespace, exports and
 //     the rest of the admin API stay with ACL's guardians (AuthorizeCapability asks ACL,
 //     which does not know this caller).
+//
+// So DQL is always the act of a named ACL identity, and the audit log has a name for it.
 
 // tenantTokenCaller reports whether the request is an end user's, on a cluster where
 // ACL would otherwise have to authorize it.
@@ -48,12 +56,14 @@ func authorizeTenantToken(ctx context.Context, qc *queryContext) error {
 	if err != nil {
 		return status.Error(codes.Unauthenticated, "the request was not attributed to a tenant: "+err.Error())
 	}
-	if ns != x.RootNamespace {
-		return nil
-	}
 	if qc.fromGraphQL {
 		return nil
 	}
+	if ns == x.RootNamespace {
+		return status.Error(codes.PermissionDenied,
+			"a tenant's token cannot run DQL in the root namespace: name the tenant, or use GraphQL")
+	}
 	return status.Error(codes.PermissionDenied,
-		"a tenant's token cannot run DQL in the root namespace: name the tenant, or use GraphQL")
+		"a tenant's token is taken for GraphQL only: DQL has no rules, and is for a service or an "+
+			"operator under its own ACL identity")
 }
