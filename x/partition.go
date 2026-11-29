@@ -166,6 +166,29 @@ func SetTenantCredentialAttacher(a TenantCredentialAttacher) {
 	tenantCredentialAttacher.Store(&a)
 }
 
+// SPIKE: a tenant resolver remembers which namespace a name leads to. When a
+// namespace is deleted, what it remembers of it is forgotten at once, so a namespace
+// made under the same name afterwards is not mistaken for the one that is gone.
+var tenantForgetter atomic.Pointer[func(ns uint64)]
+
+// SetTenantForgetter installs what a tenant resolver does when a namespace is deleted.
+func SetTenantForgetter(f func(ns uint64)) {
+	if f == nil {
+		tenantForgetter.Store(nil)
+		return
+	}
+	tenantForgetter.Store(&f)
+}
+
+// ForgetTenant tells the tenant resolver, if there is one, that a namespace is gone.
+// It reaches this alpha only: another alpha's resolver forgets when what it
+// remembers runs out (partition-dir-ttl).
+func ForgetTenant(ns uint64) {
+	if f := tenantForgetter.Load(); f != nil {
+		(*f)(ns)
+	}
+}
+
 func attachTenantCredential(ctx context.Context, r *http.Request) context.Context {
 	if a := tenantCredentialAttacher.Load(); a != nil {
 		return (*a)(ctx, r)

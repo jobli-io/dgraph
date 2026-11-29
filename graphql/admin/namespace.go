@@ -29,7 +29,8 @@ type nameNamespaceInput struct {
 }
 
 type deleteNamespaceInput struct {
-	NamespaceId int
+	NamespaceId *int
+	Name        string
 }
 
 func resolveAddNamespace(ctx context.Context, m schema.Mutation) (*resolve.Resolved, bool) {
@@ -60,21 +61,44 @@ func resolveDeleteNamespace(ctx context.Context, m schema.Mutation) (*resolve.Re
 	if err != nil {
 		return resolve.EmptyResult(m, err), false
 	}
+	// SPIKE: a namespace is deleted by its ID or by the name it is registered under.
+	var ns uint64
+	switch {
+	case req.Name != "":
+		id, found, err := edgraph.NamespaceByName(ctx, req.Name)
+		if err != nil {
+			return resolve.EmptyResult(m, err), false
+		}
+		if !found {
+			return resolve.EmptyResult(m, fmt.Errorf("no namespace is registered under the name %q", req.Name)), false
+		}
+		if req.NamespaceId != nil && uint64(*req.NamespaceId) != id {
+			return resolve.EmptyResult(m, fmt.Errorf("the name %q is registered to namespace %d, not %d",
+				req.Name, id, *req.NamespaceId)), false
+		}
+		ns = id
+	case req.NamespaceId != nil:
+		ns = uint64(*req.NamespaceId)
+	default:
+		return resolve.EmptyResult(m, errors.New("give the namespace to delete: namespaceId or name")), false
+	}
 	// No one can delete the galaxy(default) namespace.
-	if uint64(req.NamespaceId) == x.RootNamespace {
+	if ns == x.RootNamespace {
 		return resolve.EmptyResult(m, errors.New("Cannot delete default namespace")), false
 	}
-	if err = (&edgraph.Server{}).DeleteNamespace(ctx, uint64(req.NamespaceId)); err != nil {
+	if err = (&edgraph.Server{}).DeleteNamespace(ctx, ns); err != nil {
 		return resolve.EmptyResult(m, err), false
 	}
-	dropOp := "DROP_NS;" + fmt.Sprintf("%#x", req.NamespaceId)
+	// what this alpha's tenant resolver remembers of it goes with it
+	x.ForgetTenant(ns)
+	dropOp := "DROP_NS;" + fmt.Sprintf("%#x", ns)
 	if err = edgraph.InsertDropRecord(ctx, dropOp); err != nil {
 		return resolve.EmptyResult(m, err), false
 	}
 	return resolve.DataResult(
 		m,
 		map[string]interface{}{m.Name(): map[string]interface{}{
-			"namespaceId": json.Number(strconv.Itoa(req.NamespaceId)),
+			"namespaceId": json.Number(strconv.FormatUint(ns, 10)),
 			"message":     "Deleted namespace successfully",
 		}},
 		nil,

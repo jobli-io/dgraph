@@ -463,7 +463,14 @@ const adminTypes = `
 	}
 
 	input DeleteNamespaceInput {
-		namespaceId: Int!
+		"""
+		The namespace to delete, by its ID. Give this, or its name, or both (they must then agree).
+		"""
+		namespaceId: Int
+		"""
+		The namespace to delete, by the name it is registered under.
+		"""
+		name: String
 	}
 
 	input NameNamespaceInput {

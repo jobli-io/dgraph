@@ -179,6 +179,24 @@ func InstallJWTTenantResolver(claim string, dirTTL time.Duration) {
 	}
 	x.SetTenantCredentialAttacher(t.attach)
 	x.SetTenantResolver(t.resolve)
+	x.SetTenantForgetter(t.forget)
+}
+
+// forget drops what is remembered of a namespace that has been deleted: the names
+// that led to it, and the tokens resolved to it.
+func (t *jwtTenantResolver) forget(ns uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for name, e := range t.dir {
+		if e.found && e.ns == ns {
+			delete(t.dir, name)
+		}
+	}
+	for token, e := range t.tokens {
+		if e.ns == ns && !e.discovery {
+			delete(t.tokens, token)
+		}
+	}
 }
 
 // rootAuthMeta returns the JWT settings of the root namespace's GraphQL schema,
