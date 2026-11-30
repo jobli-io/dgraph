@@ -2038,7 +2038,7 @@ func (authRw *authRewriter) addAuthQueries(
 			// Either it is the only auth rule, or it is present with `OR`, which means
 			// query must return all the nodes of this type. rootQry will reference
 			// uid(queryVar) directly — so the var block must be emitted.
-			if len(objAuthQueries) == 0 || rbac == schema.Positive {
+			if (len(objAuthQueries) == 0 && objfilter == nil) || rbac == schema.Positive {
 				// Both paths produce uid(queryVar) in rootQry's OR-filter; emit the block.
 				qrys = append(qrys, varQry)
 				objfilter = &dql.FilterTree{
@@ -2056,17 +2056,28 @@ func (authRw *authRewriter) addAuthQueries(
 				// type(Workspace) and never reference the entity root var, so
 				// emitting varQry for them would produce a phantom variable that
 				// causes Dgraph to reject the query with "defined but not used".
-				if authQueriesReferenceVar(objAuthQueries, queryVar) {
+				if authQueriesReferenceVar(objAuthQueries, queryVar) || filterTreeReferencesVar(objfilter, queryVar) {
 					qrys = append(qrys, varQry)
 				}
 				qrys = append(qrys, objAuthQueries...)
+				if len(objAuthQueries) == 0 {
+					// The rule came back as a filter with no block of its own (the caller's
+					// grants compiled it against the records that pass, or against none). It
+					// is this type's rule and nothing ties it to the type: without the type
+					// it would be read as "no rule" and every record of the type shown.
+					objfilter = &dql.FilterTree{
+						Op:    "and",
+						Child: []*dql.FilterTree{{Func: buildTypeFunc(object.DgraphName())}, objfilter},
+					}
+				}
 				filts = append(filts, objfilter)
 			}
 		}
 
-		// For an interface having Auth rules in some of the implementing types, len(qrys) = 0
-		// indicates that None of the type satisfied the Auth rules, We must return Empty Query here.
-		if implementingTypesHasAuthRules && len(qrys) == 0 {
+		// For an interface having Auth rules in some of the implementing types, no query and
+		// no filter indicates that None of the type satisfied the Auth rules, We must return
+		// Empty Query here.
+		if implementingTypesHasAuthRules && len(qrys) == 0 && len(filts) == 0 {
 			return []*dql.GraphQuery{{
 				Attr: dgQuery[0].Attr + "()",
 			}}, nil
@@ -3420,6 +3431,9 @@ func buildAggregateFields(
 	// Filter for aggregate Fields. This is added to all count aggregate fields
 	// and mainField
 	fieldFilter, _ := f.ArgValue("filter").(map[string]interface{})
+	// the types the field's filter names, read before addFilter takes them out of it
+	namedTypes, typesNamed := namedMemberTypes(fieldFilter)
+	bypassed := f.EvaluateBypassAuth(auth.authVariables)
 	_, varQry := addFilter(mainField, constructedForType, fieldFilter, auth, f.Alias())
 
 	// Automatically restrict the aggregate scope to the parent selection variable
@@ -3608,7 +3622,12 @@ func buildAggregateFields(
 	}
 	var fieldAuth, retAuthQueries []*dql.GraphQuery
 	var authFilter *dql.FilterTree
-	if rbac == schema.Uncertain {
+	if constructedForType.IsInterface() && rbac != schema.Negative && !bypassed &&
+		len(f.SelectionSet()) > 0 && !auth.isWritingAuth && auth.hasAuthRules {
+		// what is counted under a field of an interface type is held to the rules of
+		// the types that implement it, as the records themselves are (nestedInterfaceAuth)
+		fieldAuth, authFilter = auth.nestedInterfaceAuth(constructedForType, namedTypes, typesNamed)
+	} else if rbac == schema.Uncertain {
 		fieldAuth, authFilter = auth.rewriteAuthQueries(constructedForType)
 	}
 	// At this stage aggregateChildren only contains the count aggregate fields and
@@ -3671,7 +3690,13 @@ func buildAggregateFields(
 // Without this a field of an interface type was held only to the rules the interface
 // declares itself, which for most interfaces is none: a record the caller could not
 // query was readable under any record that pointed at it.
-func (authRw *authRewriter) nestedInterfaceAuth(typ schema.Type) ([]*dql.GraphQuery, *dql.FilterTree) {
+//
+// named, when given, is the list of types the field's own filter asks for (memberTypes):
+// the others are filtered out of this field by that filter and are left out here. It is
+// the field's own list and not the rewriter's note of such lists (allowedTypesForEdge),
+// which is kept by type name for the whole query: read from there, one field that named
+// its types switched the rules off for every later field of the same interface.
+func (authRw *authRewriter) nestedInterfaceAuth(typ schema.Type, named []string, isNamed bool) ([]*dql.GraphQuery, *dql.FilterTree) {
 	if authRw == nil || authRw.isWritingAuth {
 		return nil, nil
 	}
@@ -3683,14 +3708,14 @@ func (authRw *authRewriter) nestedInterfaceAuth(typ schema.Type) ([]*dql.GraphQu
 	var shown []interface{}
 	open := true
 	for _, object := range typ.ImplementingTypes() {
-		if allowed, limited := authRw.allowedTypesForEdge[typ.Name()]; limited {
-			// the field's filter names the types it is about (memberTypes): the others
-			// are already filtered out
-			named := false
-			for _, a := range allowed {
-				named = named || a == object.Name()
+		if isNamed {
+			// the field's filter names the types it is about: the others are already
+			// filtered out of it
+			asked := false
+			for _, a := range named {
+				asked = asked || a == object.Name()
 			}
-			if !named {
+			if !asked {
 				continue
 			}
 		}
@@ -3741,6 +3766,23 @@ func (authRw *authRewriter) nestedInterfaceAuth(typ schema.Type) ([]*dql.GraphQu
 		return qrys, tested[0]
 	}
 	return qrys, &dql.FilterTree{Op: "or", Child: tested}
+}
+
+// namedMemberTypes returns the types a filter on an interface asks for (memberTypes), and
+// whether it asks for any.
+func namedMemberTypes(filter map[string]interface{}) ([]string, bool) {
+	mt, ok := filter["memberTypes"]
+	if !ok {
+		return nil, false
+	}
+	list, _ := mt.([]interface{})
+	names := make([]string, 0, len(list))
+	for _, n := range list {
+		if s, ok := n.(string); ok && s != "" {
+			names = append(names, s)
+		}
+	}
+	return names, true
 }
 
 // TODO(GRAPHQL-874), Optimise Query rewriting in case of multiple alias with same filter.
@@ -3828,6 +3870,8 @@ func addSelectionSetFrom(
 		}
 
 		filter, _ := f.ArgValue("filter").(map[string]interface{})
+		// the types the field's filter names, read before addFilter takes them out of it
+		namedTypes, typesNamed := namedMemberTypes(filter)
 		// if this field has been filtered out by the filter, then don't add it in DQL query
 		includeField, varQry := addFilter(child, f.Type(), filter, auth, f.Alias())
 		if crossing {
@@ -3930,7 +3974,7 @@ func addSelectionSetFrom(
 			// interface, and each is held to the rules of its own type, as it is when
 			// the interface is queried at the top.
 			auth.arrival = arrived
-			fieldAuth, authFilter = auth.nestedInterfaceAuth(f.Type())
+			fieldAuth, authFilter = auth.nestedInterfaceAuth(f.Type(), namedTypes, typesNamed)
 			auth.arrival = nil
 		} else if rbac == schema.Uncertain {
 			auth.arrival = arrived

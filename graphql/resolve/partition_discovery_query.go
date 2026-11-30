@@ -120,6 +120,13 @@ func (dr *declaredDiscoveryResolver) Resolve(ctx context.Context, q schema.Query
 		slots <- struct{}{}
 		go func(i int, at uint64) {
 			defer func() { <-slots; wg.Done() }()
+			// a panic here is outside the request's own handler: it is this place's
+			// error, not the process's
+			defer func() {
+				if r := recover(); r != nil {
+					answers[i] = EmptyResult(declared, errors.Errorf("resolving %s in namespace %d: %v", q.Name(), at, r))
+				}
+			}()
 			in := context.WithValue(x.AttachNamespace(x.AttachDiscovery(ctx, false), at), declaredReadKey{}, true)
 			// each place its own copy: resolving writes into the query's arguments
 			answers[i] = dr.inner.Resolve(in, schema.AsUnresolved(declared))
