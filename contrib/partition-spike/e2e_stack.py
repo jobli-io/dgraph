@@ -81,6 +81,7 @@ if WITH_AGENTS:
     sys.argv.remove("--agents")
 FIREBASE_ADMIN = "authserver@adept-bastion-283602.iam.gserviceaccount.com"     # as graph/Makefile's `test`
 
+DISCOVERY = os.environ.get("SPIKE_DISCOVERY") or "declared"
 GRAPH = os.path.join(P.JOBLI, "graph")
 DEV = os.path.join(P.ROOT, "run", "graph-dev")           # origin/dev, checked out for the today arm
 RUN = os.path.join(P.ROOT, "run")
@@ -123,10 +124,11 @@ class Stack:
     def __init__(self, arm):
         self.arm = arm
         self.src, self.flags, self.as_caller = ARMS[arm]
-        if os.environ.get("SPIKE_DISCOVERY"):
-            # declared: a read of a workspace's records by a request that names none is
-            # refused, and only the schema's @discovery queries reach the workspaces
-            self.flags = self.flags.replace("partition-discovery=true", "partition-discovery=%s" % os.environ["SPIKE_DISCOVERY"])
+        # declared (the default since 30 Nov): a read of a workspace's records by a request
+        # that names none is refused, and only the schema's @discovery queries reach the
+        # workspaces. The rules no longer let such a read through, so SPIKE_DISCOVERY=true
+        # (open) now answers it with nothing.
+        self.flags = self.flags.replace("partition-discovery=true", "partition-discovery=%s" % DISCOVERY)
         self.c = self.tap = None
 
     def __enter__(self):
@@ -260,7 +262,7 @@ def frontend(gateway):
 
     # Where only the declared queries reach the workspaces, the web app is built with
     # GRAPHQL_DISCOVERY=declared and asks its declared documents (api/discovery.ts)
-    only = os.environ.get("SPIKE_DISCOVERY") == "declared"
+    only = DISCOVERY == "declared"
     BY_EMAIL = P.app_query("api/discovery.ts", "DISCOVER_WORKSPACES") if only else P.app_query("api/workspace.ts", "QUERY_WORKSPACE_BY_EMAIL")
     INVITES = P.app_query("api/discovery.ts", "DISCOVER_INVITATIONS") if only else P.app_query("api/userInvitation.ts", "QUERY_USER_INVITATION")
     # the same fields, asked of the query the schema declares for a caller with no workspace
@@ -545,6 +547,74 @@ def audit_rules(gateway):
     return out
 
 
+def chat_rules(gateway):
+    """Who reads a chat they are not in (SPIKE_CHAT=1, after the front end's flow): directly,
+    and through the audit lists. The owner and the member each start a chat of their own."""
+    def ask(key, document, variables=None, workspace="test"):
+        req = urllib.request.Request(gateway + "/graphql", method="POST", data=json.dumps(
+            {"query": document, "variables": variables or {}}).encode(), headers={
+                "Content-Type": "application/json", "Authorization": "Bearer " + key, "Jobli-Workspace": workspace})
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=120))
+        except urllib.error.HTTPError as e:
+            return {}, "http %s %s" % (e.code, e.read()[:120])
+        return (r.get("data") or {}), "; ".join(e.get("message", "")[:150] for e in r.get("errors") or [])
+
+    out = collections.OrderedDict()
+    owner, member = "test@gorillajobs.app", "discovery-probe@gorillajobs.app"
+    ok = gateway_token(gateway, owner)
+    d, err = ask(ok, "{ queryWorkspace { id } queryUser { id email } queryIAMRole { id name permission } }")
+    users = {u["email"]: u["id"] for u in d.get("queryUser") or [] if u}
+    ws_id = (d.get("queryWorkspace") or [{}])[0].get("id")
+    admin = next((r["id"] for r in d.get("queryIAMRole") or [] if r and "_ALL" in (r.get("permission") or [])), None)
+    if member not in users:
+        return {"no member to try with": err or "the front end's flow did not leave one"}
+
+    def start(key, who, line):
+        d, err = ask(key, "mutation($u: ID!, $s: String) { addConversation(input: [{ subject: $s, participants: [{ user: { id: $u } }] }]) "
+                          "{ conversation { id participants { id } } } }", {"u": users[who], "s": "private to " + line})
+        c = ((d.get("addConversation") or {}).get("conversation") or [None])[0]
+        if not c or not c.get("participants"):
+            d2, err2 = ask(key, "{ queryConversation { id subject participants { id user { id } } } queryConversationParticipant { id } }")
+            return None, "started, but not read back: %s | %s | then: %s %s" % (err, json.dumps(d)[:200], err2, json.dumps(d2)[:300])
+        d, err = ask(key, "mutation($c: ID!, $p: ID!, $b: String!) { addMessage(input: [{ body: $b, role: USER, conversation: { id: $c }, sender: { id: $p } }]) "
+                          "{ message { id } } }", {"c": c["id"], "p": c["participants"][0]["id"], "b": "a private line of " + line})
+        return c["id"], err
+
+    def sees(key, chat, line):
+        got = collections.OrderedDict()
+        d, err = ask(key, "query($c: ID!) { getConversation(id: $c) { subject messages { body } } queryMessage { body } }", {"c": chat})
+        c = d.get("getConversation")
+        got["the chat itself"] = (err[:80] + " | " if err else "") + ("not shown" if not c else "shown, %d messages" % len(c.get("messages") or []))
+        got["messages listed"] = sum(1 for m in d.get("queryMessage") or [] if m and line in (m.get("body") or ""))
+        d, err = ask(key, "{ queryCreateRecord(first: 1000) { setPatch forResource { __typename } } queryUpdateRecord(first: 1000) { setPatch forResource { __typename } } }")
+        rows = [r for k in ("queryCreateRecord", "queryUpdateRecord") for r in d.get(k) or [] if r]
+        chatty = [r for r in rows if ((r.get("forResource") or {}).get("__typename") or "") in (
+            "Conversation", "Message", "ConversationParticipant", "ConversationCompaction", "MemoryEpisode")]
+        got["audit lists"] = (err[:80] + " | " if err else "") + "%d records in all, %d of chat types, %d with the private line in the values written" % (
+            len(rows), len(chatty), sum(1 for r in rows if line in (r.get("setPatch") or "")))
+        return json.dumps(got)
+
+    def grant(role, on):
+        d2, err2 = ask(ok, "mutation($i: [AddIAMBindingInput!]!) { addIAMBinding(input: $i) { iAMBinding { id } } }",
+                       {"i": [{"forResource": {"id": on}, "forUserMember": [{"id": users[member]}], "forRole": [{"id": role}]}]})
+        time.sleep(6)
+        return err2
+
+    err = grant(admin, ws_id)                             # the member is made an admin of the workspace
+    mk = gateway_token(gateway, member)
+    owners, err1 = start(ok, owner, "the owner")
+    members, err2 = start(mk, member, "the member")
+    out["the owner and the member, now an admin of the workspace, each start a chat of their own"] = "; ".join(
+        x for x in (err, err1, err2) if x) or "started"
+    if owners:
+        out["the owner reads their own chat"] = sees(ok, owners, "the owner")
+        out["the admin member reads the owner's chat"] = sees(mk, owners, "the owner")
+    if members:
+        out["the owner reads the member's chat"] = sees(ok, members, "the member")
+    return out
+
+
 def suite_env():
     """The environment the suite runs in. In a real run it opens its own ngrok tunnel for
     the webhooks it listens for, with the token graph/.env holds (read here, not shown)."""
@@ -616,6 +686,12 @@ def run(arm, extra):
                     print("  audit records: %s: %s" % (k, v[:900]), flush=True)
             except Exception as e:
                 print("  audit records: the requests could not be made: %r" % e, flush=True)
+        if os.environ.get("SPIKE_CHAT") and not REAL:
+            try:
+                for k, v in chat_rules(s.gateway).items():
+                    print("  chats: %s: %s" % (k, v[:900]), flush=True)
+            except Exception as e:
+                print("  chats: the requests could not be made: %r" % e, flush=True)
         why = {}
         for name, action in results.items():
             if action == "fail":

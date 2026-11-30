@@ -64,7 +64,10 @@ SOURCE = os.path.join(ROOT, "run", "rj")
 CLOSED = not os.environ.get("SPIKE_OPEN")
 FLAGS = (T.TARGET + (T.DOOR + T.SERVICES if CLOSED else "")
          + "; partition-new-predicates=true; partition-discovery=%s; partition-discovery-ttl=5s"
-         % os.environ.get("SPIKE_DISCOVERY", "open"))
+         # declared: only the schema's @discovery queries answer a request that names no
+         # workspace. The rules no longer let such a read through (graph/.graphql, 30 Nov),
+         # so `open` now answers it with nothing; it is kept to show that.
+         % os.environ.get("SPIKE_DISCOVERY", "declared"))
 SERVICE = "svc-lambda"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-new", 8094
 AGENTS, AGENTS_PORT = "jobli-agents-new", 8010
