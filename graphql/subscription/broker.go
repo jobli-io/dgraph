@@ -41,6 +41,9 @@ type InvalidationMessage struct {
 	// Writes is what was committed in the partition, by name: an alpha that takes the
 	// message forgets what it remembered about callers by it (resolve/partition_writes.go).
 	Writes *resolve.CommittedWrites `json:"writes,omitempty"`
+	// ForgetTenant: the namespace was deleted or renamed. An alpha that takes the
+	// message forgets which name led to it; nothing else is done with it.
+	ForgetTenant bool `json:"forget_tenant,omitempty"`
 }
 
 // origin names this process. An alpha whose peers are on its own host (addresses it
@@ -303,4 +306,11 @@ func isLocalIP(ipStr string) bool {
 		}
 	}
 	return false
+}
+
+// TellTenantForgotten tells the other alphas that a namespace was deleted or renamed,
+// so that the name it had stops leading to it there too, and not when what they
+// remember of it runs out.
+func TellTenantForgotten(ns uint64) {
+	_ = GetBroker().Publish(context.Background(), &InvalidationMessage{Namespace: ns, HasNamespace: true, ForgetTenant: true})
 }

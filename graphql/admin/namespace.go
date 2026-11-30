@@ -15,6 +15,7 @@ import (
 	"github.com/dgraph-io/dgraph/v25/edgraph"
 	"github.com/dgraph-io/dgraph/v25/graphql/resolve"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
+	"github.com/dgraph-io/dgraph/v25/graphql/subscription"
 	"github.com/dgraph-io/dgraph/v25/x"
 )
 
@@ -89,8 +90,10 @@ func resolveDeleteNamespace(ctx context.Context, m schema.Mutation) (*resolve.Re
 	if err = (&edgraph.Server{}).DeleteNamespace(ctx, ns); err != nil {
 		return resolve.EmptyResult(m, err), false
 	}
-	// what this alpha's tenant resolver remembers of it goes with it
+	// what this alpha's tenant resolver remembers of it goes with it, and the other
+	// alphas' too
 	x.ForgetTenant(ns)
+	subscription.TellTenantForgotten(ns)
 	dropOp := "DROP_NS;" + fmt.Sprintf("%#x", ns)
 	if err = edgraph.InsertDropRecord(ctx, dropOp); err != nil {
 		return resolve.EmptyResult(m, err), false
@@ -122,6 +125,7 @@ func resolveNameNamespace(ctx context.Context, m schema.Mutation) (*resolve.Reso
 	// what this alpha's tenant resolver remembers of the namespace was under its old
 	// name: a renamed tenant is not found by that name any more
 	x.ForgetTenant(uint64(req.NamespaceId))
+	subscription.TellTenantForgotten(uint64(req.NamespaceId))
 	return resolve.DataResult(
 		m,
 		map[string]interface{}{m.Name(): map[string]interface{}{

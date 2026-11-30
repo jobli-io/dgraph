@@ -161,6 +161,10 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 
 // OnInvalidate is the broker callback. It routes incoming invalidations to the correct poll buckets.
 func (p *Poller) OnInvalidate(msg *InvalidationMessage) {
+	if msg.ForgetTenant {
+		// about the registry of namespaces, not about any record
+		return
+	}
 	holding, mentioning := p.dependencyReg.AffectedBuckets(msg.UIDs, msg.Types, msg.Predicates)
 	if len(holding)+len(mentioning) == 0 {
 		return

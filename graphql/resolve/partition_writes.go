@@ -319,6 +319,8 @@ func NotePeerWrites(ns uint64, w *CommittedWrites) {
 		return
 	}
 	notePartitionWrites(ns, w.Names, w.All)
+	// and where callers are found, which this alpha remembers too
+	forgetPlacesAfter(w.Names, w.All)
 }
 
 func init() {

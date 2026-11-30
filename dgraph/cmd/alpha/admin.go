@@ -240,6 +240,11 @@ func adminSubscriptionInvalidateHandler(w http.ResponseWriter, r *http.Request) 
 	broker := subscription.GetBroker()
 	if msg.FromHere() {
 		// our own message, sent back by our own broadcast: it was handled when published
+	} else if msg.ForgetTenant {
+		// another alpha deleted or renamed a namespace
+		if msg.HasNamespace {
+			x.ForgetTenant(msg.Namespace)
+		}
 	} else if clusterBroker, ok := broker.(*subscription.NativeClusterBroker); ok {
 		// what another alpha committed: forget what it can have changed, and let the
 		// subscriptions here hear of it
