@@ -10,8 +10,12 @@ proof_real.stage_extract moved the first, for every workspace at once:
   split    one pass says which workspace each record is in (`inWorkspace`, or the groups it
            is in; what says nothing goes with the record that reaches it), a second writes
            one file of triples per workspace, every ID kept
-  load     each workspace gets a partition under its name and its triples; the copies of
-           control-plane records are then taken out of it (catalogue.strip_partition)
+  load     each workspace gets a partition under its name and its triples, and its records
+           are counted by type against what was written for it; the copies of control-plane
+           records are then taken out of it (catalogue.strip_partition)
+  verify   every workspace's members are counted in its partition against the source (the
+           root namespace, which still holds everything): nothing that removes from the root
+           runs unless they agree
   dangling the edges to records with no type (what is left of removed records) are taken
            out of every partition, where today's rules hide such a record
   signin   a client that people sign in through (the web app) is not an app of a
@@ -28,7 +32,12 @@ proof_real.stage_extract moved the first, for every workspace at once:
 The playground must be stopped (web_stack.py up) while this runs, but for `dangling`,
 `signin` and `catprefs`, which can also be run on it as it stands (--live).
 
+A run that stops (a failure, or the machine) is run again with the same command: a stage
+already done is skipped, a workspace already loaded is not loaded again, and a removal goes
+on from the batches that were not done. Each stage's time is kept (state.json, `timing`).
+
   python3 web_migrate.py                  # all stages, in order; a stage already done is skipped
+  SPIKE_PLAYGROUND=mg python3 web_migrate.py   # the same on another copy of the source: a rehearsal
   python3 web_migrate.py load anchors     # only these
   python3 web_migrate.py dangling --live  # on the running playground, through tokens
   python3 web_migrate.py signin --live    # the same, for the sign-in clients' installs
@@ -45,6 +54,7 @@ import time
 
 import catalogue as K
 import proof_real as P
+import web_stack
 from spikelib import Cluster
 from web_stack import HOME, NAME
 
@@ -199,14 +209,36 @@ def stage_split(c):
     done = {e.get("name") for e in c.registry()}
     os.makedirs(os.path.join(WORK, "rdf"), exist_ok=True)
     outs = {ws: open(os.path.join(WORK, "rdf", "%x.rdf" % ws), "wb") for ws in workspaces if names.get(ws) not in done}
-    keeps = {ws: None for ws in workspaces}
+    # A field taken out of the schema leaves its values on the records, and a delete only
+    # removes what the record's types declare: such a value outlives its record as a
+    # fragment with no type. The database still lists the predicate, so what tells it apart
+    # is that no type has it as a field. That is also true of what a service writes outside
+    # the schema on purpose (the automation trigger records), so nothing is dropped for it
+    # alone: the predicates in no type are counted and reported, and the ones named in
+    # MIGRATE_DROP_PREDICATES (or in migrate/drop-predicates.txt, one to a line) are not carried.
+    sch = c.dql("schema {}", ns=0).get("data") or {}
+    in_a_type = {f["name"].encode() for t in sch.get("types") or [] for f in t.get("fields") or []}
+    drop = set(x.strip().encode() for x in os.environ.get("MIGRATE_DROP_PREDICATES", "").split(",") if x.strip())
+    listed = os.path.join(WORK, "drop-predicates.txt")
+    if os.path.exists(listed):
+        drop |= set(x.strip().encode() for x in open(listed).read().split() if x.strip())
+    declared = None
+    untyped_preds, undeclared = {}, {}
+    for v in stats.values():
+        v["types"] = {}
     for line in root_lines(files):
         m = P.SUBJ.match(line)
         if not m or m.group(2).startswith(b"dgraph.graphql"):
             continue
+        if m.group(2) in drop:
+            undeclared[m.group(2)] = undeclared.get(m.group(2), 0) + 1
+            continue
+        if in_a_type and m.group(2) not in in_a_type and not m.group(2).startswith(b"dgraph."):
+            untyped_preds[m.group(2)] = untyped_preds.get(m.group(2), 0) + 1
         s = int(m.group(1), 16)
         e = P.EDGE.match(line)
         o = int(e.group(3), 16) if e else None
+        t = None if e else P.TYPE.match(line)
         for ws in where.get(s, ()):
             if ws not in outs:
                 continue
@@ -214,14 +246,27 @@ def stage_split(c):
                 continue
             outs[ws].write(line + b"\n")
             stats[ws]["triples"] += 1
+            if t:
+                name = t.group(2).decode()
+                stats[ws]["types"][name] = stats[ws]["types"].get(name, 0) + 1
         if not e:
             for ws in refs_of.get(s, ()):
                 if ws in outs and ws not in where.get(s, ()):
                     outs[ws].write(line + b"\n")
                     stats[ws]["triples"] += 1
+                    if t:
+                        name = t.group(2).decode()
+                        stats[ws]["types"][name] = stats[ws]["types"].get(name, 0) + 1
     for f in outs.values():
         f.close()
-    del keeps
+    if undeclared:
+        print("split: %d triples of the %d predicates named to be dropped are not carried" % (sum(undeclared.values()), len(undeclared)),
+              flush=True)
+    if untyped_preds:
+        worst = sorted(untyped_preds.items(), key=lambda kv: -kv[1])[:8]
+        print("split: %d triples are of %d predicates that no type has as a field (carried; see state.json, `in_no_type`); most: %s" % (
+            sum(untyped_preds.values()), len(untyped_preds), ", ".join("%s %d" % (k.decode(), n) for k, n in worst)), flush=True)
+    keep_state(dropped={k.decode(): n for k, n in undeclared.items()}, in_no_type={k.decode(): n for k, n in untyped_preds.items()})
     # what leaves the root namespace afterwards: every record a workspace keeps, but the control plane's
     gone = sorted(x for x in where if x not in control)
     with open(os.path.join(WORK, "migrated.txt"), "w") as f:
@@ -280,17 +325,91 @@ def stage_load(c):
                 failed.append((name, errs[0]))
                 print("load: %s was not loaded whole: %s" % (name, errs[0]), flush=True)
                 continue
+            # Every record written for the workspace is there, by type, before anything is
+            # taken out of the partition. A workspace that does not agree is not marked
+            # loaded: the next run loads it again (the same triples, the same IDs).
+            diff = type_counts_differ(c, ns, v.get("types"))
+            if diff:
+                failed.append((name, "counts differ: %s" % diff))
+                print("load: %s does not hold what was written for it: %s" % (name, diff), flush=True)
+                continue
             stripped = K.strip_partition(c, ns)
-            loaded[key] = {"name": name, "namespace": ns, "triples": v["triples"], "removed": sum(stripped["removed"].values())}
+            loaded[key] = {"name": name, "namespace": ns, "triples": v["triples"], "removed": sum(stripped["removed"].values()),
+                           "records": sum((v.get("types") or {}).values()), "counted": v.get("types") is not None}
+            keep_state(loaded=loaded)
             if i % 20 == 19 or v["triples"] > 500000:
-                keep_state(loaded=loaded)
                 print("load: %d of %d workspaces, last %s (%d triples), %.0f s" % (i + 1, len(todo), name, v["triples"], time.time() - start),
                       flush=True)
+            stop_here("load", i + 1)
     keep_state(loaded=loaded)
     print("load: %d workspaces in their partitions, %d triples, %.0f s; %d failed" % (
         len(loaded), sum(v["triples"] for v in loaded.values()), time.time() - start, len(failed)), flush=True)
     if failed:
         raise SystemExit("not every workspace was loaded: %s" % failed[:3])
+
+
+def type_counts_differ(c, ns, expected):
+    """Compares a partition's records by type with what the split wrote for the workspace.
+    Returns what differs ("" if nothing, or if the split kept no counts). A record has
+    several types (its own and its interfaces'), and is counted under each: a block for
+    each type, since grouping by dgraph.type counts a record under one of them only."""
+    if not expected:
+        return ""
+    types = sorted(expected)
+    query = "{ %s }" % " ".join("t%d(func: type(%s)) { count(uid) }" % (i, t) for i, t in enumerate(types))
+    r = c.dql(query, ns=ns)
+    if r.get("errors"):
+        return "could not be counted: %s" % r["errors"][0].get("message", "")[:120]
+    d = r.get("data") or {}
+    got = {t: ((d.get("t%d" % i) or [{}])[0]).get("count", 0) for i, t in enumerate(types)}
+    return "; ".join("%s %d, written %d" % (t, got[t], expected[t]) for t in types if got[t] != expected[t])[:400]
+
+
+# What the source and a partition are both asked: the workspace's members, but the control
+# plane's records and the photos (an app's photos are taken out of a partition with it).
+MEMBERS = " AND ".join("NOT type(%s)" % t.decode() for t in sorted(
+    {b"IntegrationApp", b"IntegrationAppManifest", b"UserAccount", b"DeviceToken", b"NotificationPreference",
+     b"CategoryPreference", b"GlobalPhoto", b"GlobalPhotoOwner", b"Photo"}))
+
+
+def stage_verify(c):
+    """Each workspace's members, counted in its partition and in the source. The source is
+    the root namespace as it still is: this has to run before anything is removed from it."""
+    s = state()
+    if s.get("anchors") or s.get("clean_started"):
+        raise SystemExit("verify: the root namespace has already had records removed, so it is no longer the source")
+    start = time.time()
+    rows = (c.dql("{ q(func: has(WorkspaceMember.inWorkspace)) @filter(%s) @groupby(WorkspaceMember.inWorkspace) { count(uid) } }" % MEMBERS,
+                  ns=0).get("data") or {}).get("q") or []
+    source = {int(g["WorkspaceMember.inWorkspace"], 16): g["count"] for r in rows for g in r.get("@groupby") or []}
+    wrong, checked, members = [], 0, 0
+    for key, v in sorted(s.get("loaded", {}).items()):
+        d = (c.dql("{ q(func: has(WorkspaceMember.inWorkspace)) @filter(%s) { n: count(uid) } }" % MEMBERS, ns=v["namespace"]).get("data") or {})
+        here = ((d.get("q") or [{}])[0]).get("n", 0)
+        there = source.get(int(key, 16), 0)
+        checked += 1
+        members += here
+        if here != there:
+            wrong.append((v["name"], here, there))
+    uncounted = sum(1 for v in s.get("loaded", {}).values() if not v.get("counted"))
+    print("verify: %d workspaces, %d members in their partitions; %d differ from the source%s (%.0f s)" % (
+        checked, members, len(wrong), "; %d were loaded before counts by type were kept" % uncounted if uncounted else "",
+        time.time() - start), flush=True)
+    for name, here, there in wrong[:10]:
+        print("verify:   %s: %d in its partition, %d in the source" % (name, here, there), flush=True)
+    keep_state(verify=not wrong, verify_checked=checked, verify_wrong=[list(w) for w in wrong[:50]])
+    if wrong:
+        raise SystemExit("verify: not every workspace agrees with the source; nothing is removed from the root namespace")
+
+
+def stop_here(stage, units):
+    """MIGRATE_STOP_AFTER=load:40,clean:300 stops a run after that many workspaces or
+    batches of a stage, the way a failure would: for showing that the next run goes on."""
+    for part in os.environ.get("MIGRATE_STOP_AFTER", "").split(","):
+        name, _, n = part.partition(":")
+        if name == stage and n.isdigit() and units >= int(n) and not state().get("stopped_" + stage):
+            keep_state(**{"stopped_" + stage: units})
+            raise SystemExit("%s: stopped after %d, as asked (MIGRATE_STOP_AFTER)" % (stage, units))
 
 
 DECL = re.compile(r"^(type|interface|union|enum|input|scalar|directive) (\w+)", re.M)
@@ -469,6 +588,22 @@ def stage_catprefs(c, live=False):
     lines = ["<%s> <CategoryPreference.forPreference> <%s> ." % (row, pref)
              for row, (pref, has) in sorted(owner.items()) if not has and row not in shared]
     failed = []
+    if not live:
+        # The edge is one preference, not a list. Written before the schema that says so is
+        # loaded, the store takes it for a list, and then refuses that schema ("Schema change
+        # not allowed from [uid] => uid"): found by rehearsing the migration. So its shape is
+        # declared first; where an earlier run already wrote it as a list, it is put right.
+        PRED = "CategoryPreference.forPreference"
+        shape = ((c.dql("schema(pred: [%s]) { type list }" % PRED, 0).get("data") or {}).get("schema") or [{}])[0]
+        if shape.get("list"):
+            r = c.post("/alter", json.dumps({"drop_attr": PRED}), 0, "application/json")
+            if r.get("errors"):
+                failed.append("the list-shaped edge could not be dropped: %s" % r["errors"][0].get("message", "")[:150])
+            lines = ["<%s> <%s> <%s> ." % (row, PRED, pref) for row, (pref, has) in sorted(owner.items()) if row not in shared]
+            print("catprefs: the edge had been written as a list; dropped, to be written again as one preference", flush=True)
+        r = c.alter("%s: uid ." % PRED, 0)
+        if r.get("errors"):
+            failed.append("the edge's shape could not be declared: %s" % r["errors"][0].get("message", "")[:150])
     for i in range(0, len(lines), 1000):
         raw = "\n".join(lines[i:i + 1000]).encode()
         if live:
@@ -486,16 +621,47 @@ def stage_catprefs(c, live=False):
 
 
 def remove(c, uids, label):
+    """Removes records from the root namespace, a thousand to a batch. The batches that
+    are done are kept in a file, so a run that stops goes on from there; a batch that
+    keeps being aborted (batches run eight at a time and can touch the same index keys)
+    is tried again at the end, alone."""
     start = time.time()
+    uids = sorted(uids)
     chunks = [b"\n".join(b"<0x%s> * * ." % u.encode() for u in uids[i:i + 1000]) for i in range(0, len(uids), 1000)]
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        errs = [e for e in pool.map(lambda b: send(c, 0, b, delete=True), chunks) if e]
-    print("%s: %d records removed from the root namespace in %.0f s%s" % (
-        label, len(uids), time.time() - start, "; %d batches failed: %s" % (len(errs), errs[0]) if errs else ""), flush=True)
-    return not errs
+    path = os.path.join(WORK, "%s.done" % label)
+    done = set(int(x) for x in open(path).read().split()) if os.path.exists(path) else set()
+    todo = [i for i in range(len(chunks)) if i not in done]
+    if done:
+        print("%s: %d of %d batches were done by an earlier run" % (label, len(done), len(chunks)), flush=True)
+    failed, n = [], 0
+    with open(path, "a") as log, concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for at in range(0, len(todo), 64):
+            part = todo[at:at + 64]
+            for i, err in zip(part, pool.map(lambda i: send(c, 0, chunks[i], delete=True, attempts=12), part)):
+                if err:
+                    failed.append(i)
+                else:
+                    log.write("%d\n" % i)
+                    n += 1
+            log.flush()
+            stop_here(label, n)
+        still = []
+        for i in failed:
+            err = send(c, 0, chunks[i], delete=True, attempts=40)
+            if err:
+                still.append((i, err))
+            else:
+                log.write("%d\n" % i)
+        log.flush()
+    print("%s: %d records in %d batches removed from the root namespace in %.0f s; %d batches were tried again alone%s" % (
+        label, len(uids), len(chunks), time.time() - start, len(failed),
+        "; %d still failed: %s" % (len(still), still[0][1]) if still else ""), flush=True)
+    return not still
 
 
 def stage_anchors(c):
+    if not state().get("verify"):
+        raise SystemExit("anchors: the workspaces have not been checked against the source (run `verify` first)")
     d = c.dql("{ w(func: type(Workspace)) { uid } u(func: type(User)) { uid } }", ns=0).get("data") or {}
     uids = [x["uid"][2:] for k in ("w", "u") for x in d.get(k) or []]
     ok = remove(c, uids, "anchors")
@@ -506,7 +672,10 @@ def stage_anchors(c):
 
 
 def stage_clean(c):
+    if not state().get("verify"):
+        raise SystemExit("clean: the workspaces have not been checked against the source (run `verify` first)")
     uids = open(os.path.join(WORK, "migrated.txt")).read().split()
+    keep_state(clean_started=True)
     ok = remove(c, uids, "clean")
     left = c.dql("{ all(func: has(dgraph.type)) { count(uid) } c(func: type(Candidate)) { count(uid) } j(func: type(Job)) { count(uid) } "
                  "apps(func: type(IntegrationApp)) { count(uid) } accounts(func: type(UserAccount)) { count(uid) } }", ns=0).get("data")
@@ -514,8 +683,21 @@ def stage_clean(c):
     keep_state(clean=ok)
 
 
-STAGES = [("export", stage_export), ("split", stage_split), ("load", stage_load), ("dangling", stage_dangling),
-          ("signin", stage_signin), ("catprefs", stage_catprefs), ("anchors", stage_anchors), ("clean", stage_clean)]
+STAGES = [("export", stage_export), ("split", stage_split), ("load", stage_load), ("verify", stage_verify),
+          ("dangling", stage_dangling), ("signin", stage_signin), ("catprefs", stage_catprefs), ("anchors", stage_anchors),
+          ("clean", stage_clean)]
+
+
+def disk_mb(c):
+    """What the alpha's data takes on disk."""
+    total = 0
+    for base, _, files in os.walk(os.path.join(c.alpha_dir(0), "p")):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    return total >> 20
 
 
 def main():
@@ -530,7 +712,10 @@ def main():
     if unknown:
         raise SystemExit(__doc__)
     if not os.path.isdir(os.path.join(HOME, "alpha0")):
-        raise SystemExit("there is no playground yet: run web_stack.py up once")
+        if not os.environ.get("SPIKE_PLAYGROUND"):
+            raise SystemExit("there is no playground yet: run web_stack.py up once")
+        web_stack.copy()   # a rehearsal: a new copy of the source
+    os.makedirs(WORK, exist_ok=True)
     done = state()
     with cluster() as c:
         c.wait_ready(0, timeout=900)
@@ -540,8 +725,23 @@ def main():
             if not asked and (done.get(name) or (name == "load" and done.get("anchors"))):
                 print("%s: already done" % name)
                 continue
-            stage(c)
+            began, before = time.time(), disk_mb(c)
+            try:
+                stage(c)
+            finally:
+                # the time a stage took over every run of it, and the data's size after it
+                timing = state().get("timing", {})
+                t = timing.get(name, {"seconds": 0, "runs": 0})
+                t.update(seconds=round(t["seconds"] + time.time() - began, 1), runs=t["runs"] + 1,
+                         disk_mb_before=t.get("disk_mb_before", before), disk_mb_after=disk_mb(c))
+                timing[name] = t
+                keep_state(timing=timing)
             done = state()
+        timing = state().get("timing", {})
+        if timing:
+            print("timing: " + "; ".join("%s %.0f s (%d run%s, %d MB after)" % (
+                n, timing[n]["seconds"], timing[n]["runs"], "" if timing[n]["runs"] == 1 else "s", timing[n]["disk_mb_after"])
+                for n, _ in STAGES if n in timing), flush=True)
 
 
 if __name__ == "__main__":

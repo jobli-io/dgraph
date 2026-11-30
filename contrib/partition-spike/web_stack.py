@@ -59,7 +59,9 @@ import spike_rs256 as RS256
 import target_state as TS
 from spikelib import ROOT, Cluster
 
-NAME = "ux"
+# SPIKE_PLAYGROUND names another copy of the proof cluster to work on (a rehearsal of the
+# migration, say), beside the playground. It uses the same ports, so one runs at a time.
+NAME = os.environ.get("SPIKE_PLAYGROUND", "ux")
 HOME = os.path.join(ROOT, "run", NAME)
 SOURCE = os.path.join(ROOT, "run", "rj")
 CLOSED = not os.environ.get("SPIKE_OPEN")
