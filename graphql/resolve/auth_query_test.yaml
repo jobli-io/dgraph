@@ -2259,3 +2259,55 @@
       Nested_Y_Auth5_x as var(func: type(Nested_X)) @filter(eq(Nested_X.b, true))
       Nested_Y_3 as var(func: uid(Nested_Y_4)) @filter(uid(Nested_Y_Auth5))
     }
+
+# Question has a rule of its own beside the one it inherits from Post, Answer has only
+# the inherited one, and FbPost also inherits MsgPost's, which this caller (no ROLE)
+# cannot meet: it is left out.
+- name: "A field of an interface type is held to the rules of the types that implement it"
+  gqlquery: |
+    query {
+      queryAuthor {
+        name
+        posts {
+          text
+        }
+      }
+    }
+  jwtvar:
+    USER: user1
+    ANS: "true"
+  dgquery: |-
+    query {
+      queryAuthor(func: uid(AuthorRoot)) {
+        Author.name : Author.name
+        Author.posts : Author.posts @filter(uid(Post_1)) {
+          dgraph.type
+          Post.text : Post.text
+          dgraph.uid : uid
+        }
+        dgraph.uid : uid
+      }
+      AuthorRoot as var(func: uid(Author_8))
+      Author_8 as var(func: type(Author))
+      var(func: uid(AuthorRoot)) {
+        Post_2 as Author.posts
+      }
+      Question_3 as var(func: uid(Post_2)) @filter(type(Question))
+      Question_Auth4 as var(func: uid(Question_3)) @filter(eq(Question.answered, true)) @cascade {
+        Question.id : uid
+      }
+      Question_Auth5 as var(func: uid(Question_3)) @cascade {
+        dgraph.type
+        Post.author : Post.author @filter(eq(Author.name, "user1")) {
+          Author.name : Author.name
+        }
+      }
+      Answer_6 as var(func: uid(Post_2)) @filter(type(Answer))
+      Answer_Auth7 as var(func: uid(Answer_6)) @cascade {
+        dgraph.type
+        Post.author : Post.author @filter(eq(Author.name, "user1")) {
+          Author.name : Author.name
+        }
+      }
+      Post_1 as var(func: uid(Post_2)) @filter(((type(Question) AND (uid(Question_Auth4) AND uid(Question_Auth5))) OR (type(Answer) AND uid(Answer_Auth7))))
+    }

@@ -246,6 +246,9 @@ type callerGrants struct {
 	waiting int
 	// noLists: a cascade is not compiled against a list of the records that pass.
 	noLists bool
+	// askingTenant is set while the tenant type's own rule is compiled to be asked
+	// (tenantRecordHolds), so that compiling it does not ask again.
+	askingTenant bool
 }
 
 // grantsEpoch returns the count of the writes in ns that could have changed what its
@@ -354,12 +357,117 @@ func (g *callerGrants) simplify(typ schema.Type, rn *schema.RuleNode, arr *arriv
 	if arr != nil {
 		key.pred, key.from = arr.pred, arr.from.Name()
 	}
+	if g.askingTenant {
+		// the tenant's own rule is being compiled to be asked: reduced as a query's is
+		out, _ := g.strip(typ, rn, arr)
+		return out
+	}
 	if out, ok := g.rules[key]; ok {
 		return out
+	}
+	if g.tenantRecordHolds(typ, rn) {
+		// The record asked about is the tenant itself, and it passes its own rule.
+		g.rules[key] = nil
+		return nil
 	}
 	out, _ := g.strip(typ, rn, arr)
 	g.rules[key] = out
 	return out
+}
+
+// tenantRecordHolds reports whether typ is the type a partition holds one record of
+// (@tenant), rn is its query rule, and every record of it in the partition passes
+// that rule for this caller.
+//
+// The tenant's own rule is the widest in a schema: every type that lets a member in
+// through the tenant adds a way to pass it, and each way is a walk over that type's
+// records. In a partition the walks are all about the one record, so they are run
+// once for a caller and the answer is kept as the other answers here are: for the
+// ttl, and no longer than the partition's next write to what the rules read. A read
+// of the tenant's record, at the top of a query or under any record that points at
+// it, then costs nothing more.
+//
+// Only the query rule is asked this way. The rule is compiled by the rewriter as it
+// would be inside a query, so the answer is the one the query would have got.
+func (g *callerGrants) tenantRecordHolds(typ schema.Type, rn *schema.RuleNode) bool {
+	if !grantsConf.tenantRules || typ == nil || rn == nil || !typ.IsTenant() || rn != queryAuthSelector(typ) {
+		return false
+	}
+	if a, ok := g.answers[rn]; ok {
+		return !a.unknown && a.all
+	}
+	key := ruleKey{ns: g.ns, caller: g.caller, rule: rn}
+	now := time.Now()
+	if grantsConf.ttl > 0 {
+		grantsConf.mu.RLock()
+		a, ok := grantsConf.byRule[key]
+		grantsConf.mu.RUnlock()
+		if ok && now.Before(a.until) && a.epoch == g.epoch {
+			grantsConf.remembered.Add(1)
+			g.answers[rn] = a
+			return !a.unknown && a.all
+		}
+	}
+	a := g.ask(func() (string, bool) { return g.tenantRecordQuestion(typ) })
+	g.answers[rn] = a
+	if grantsConf.ttl > 0 && !a.unknown {
+		a.until, a.epoch = now.Add(grantsConf.ttl), g.epoch
+		grantsConf.mu.Lock()
+		if len(grantsConf.byRule) >= maxCachedGrants {
+			grantsConf.byRule = make(map[ruleKey]answer)
+		}
+		grantsConf.byRule[key] = a
+		grantsConf.mu.Unlock()
+	}
+	return !a.unknown && a.all
+}
+
+// tenantRecordQuestion is the tenant type's own rule as a query: how many records
+// the type has in the partition, and how many of them pass. The rule is compiled by
+// the path a query of the type takes (less what this caller's grants already settle,
+// and with the walks its branches share run once), so it costs what one such query did.
+func (g *callerGrants) tenantRecordQuestion(typ schema.Type) (string, bool) {
+	rw := &authRewriter{
+		authVariables:       g.claims,
+		varGen:              NewVariableGenerator(),
+		selector:            queryAuthSelector,
+		hasAuthRules:        true,
+		cascadeVarCache:     make(map[cascadeCacheKey]string),
+		allowedTypesForEdge: make(map[string][]string),
+		grants:              g,
+		// a partition holds one record of the tenant's type: its rule is compiled as
+		// for a read of one record, each walk starting from what that record points at
+		forceForward: true,
+		isSelective:  true,
+	}
+	root := rw.varGen.Next(typ, "", "", false)
+	rw.varName = root
+	g.askingTenant = true
+	blocks, filter := rw.rewriteAuthQueries(typ)
+	g.askingTenant = false
+	if filter == nil {
+		return "", false
+	}
+	blocks, same := deduplicateAuthVarBlocks(blocks)
+	if len(same) > 0 {
+		applyAuthVarSubst(filter, same)
+	}
+	of := typ.DgraphName()
+	passing := func(name string) *dql.GraphQuery {
+		return &dql.GraphQuery{
+			Attr:   name,
+			Func:   &dql.Function{Name: "uid", Args: []dql.Arg{{Value: root}}},
+			Filter: filter,
+		}
+	}
+	held, passed := passing("held"), passing("passed")
+	held.Args = map[string]string{"first": strconv.Itoa(maxHeld + 1)}
+	held.Children = []*dql.GraphQuery{{Attr: "uid"}}
+	passed.Children = countOnly
+	out := []*dql.GraphQuery{{Attr: "var", Var: root, Func: &dql.Function{Name: "type", Args: []dql.Arg{{Value: of}}}}}
+	out = append(out, blocks...)
+	out = append(out, allOf(of), held, passed)
+	return dgraph.AsString(out), true
 }
 
 // isRuleLeaf reports whether rn is a plain rule query on the record's own type.

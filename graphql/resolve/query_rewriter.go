@@ -122,6 +122,15 @@ func hasAuthRules(field schema.Field, authRw *authRewriter) bool {
 	if rn != nil {
 		return true
 	}
+	// The records a field of an interface type leads to are held to the rules of
+	// their own types (nestedInterfaceAuth).
+	if typ := field.ConstructedFor(); typ != nil && typ.IsInterface() {
+		for _, object := range typ.ImplementingTypes() {
+			if authRw.rules(object) != nil {
+				return true
+			}
+		}
+	}
 
 	for _, childField := range field.SelectionSet() {
 		if authRules := hasAuthRules(childField, authRw); authRules {
@@ -3650,6 +3659,90 @@ func buildAggregateFields(
 	return aggregateChildren, retAuthQueries
 }
 
+// nestedInterfaceAuth returns the rules of a field whose type is an interface, read
+// under a record: the rules of each type that implements the interface, each asked of
+// the records of that type the edge leads to (uid(authRw.varName)). An implementing
+// type inherits the interface's own rules, so these stand in for them.
+//
+// A type whose rules the caller meets whatever the record (or that has none) is shown
+// by its type alone; a type the caller can never read is left out. Where every type is
+// shown, there is nothing to test and both results are nil.
+//
+// Without this a field of an interface type was held only to the rules the interface
+// declares itself, which for most interfaces is none: a record the caller could not
+// query was readable under any record that pointed at it.
+func (authRw *authRewriter) nestedInterfaceAuth(typ schema.Type) ([]*dql.GraphQuery, *dql.FilterTree) {
+	if authRw == nil || authRw.isWritingAuth {
+		return nil, nil
+	}
+	edgeVar := authRw.varName
+	defer func() { authRw.varName = edgeVar }()
+
+	var qrys []*dql.GraphQuery
+	var tested []*dql.FilterTree
+	var shown []interface{}
+	open := true
+	for _, object := range typ.ImplementingTypes() {
+		if allowed, limited := authRw.allowedTypesForEdge[typ.Name()]; limited {
+			// the field's filter names the types it is about (memberTypes): the others
+			// are already filtered out
+			named := false
+			for _, a := range allowed {
+				named = named || a == object.Name()
+			}
+			if !named {
+				continue
+			}
+		}
+		switch authRw.evaluateStaticRules(object) {
+		case schema.Negative:
+			open = false
+			continue
+		case schema.Positive:
+			shown = append(shown, object.DgraphName())
+			continue
+		}
+		typeVar := authRw.varGen.Next(object, "", "", authRw.isWritingAuth)
+		authRw.varName = typeVar
+		blocks, filter := authRw.rewriteAuthQueries(object)
+		authRw.varName = edgeVar
+		if filter == nil {
+			// no rule to test
+			shown = append(shown, object.DgraphName())
+			continue
+		}
+		open = false
+		if authQueriesReferenceVar(blocks, typeVar) || filterTreeReferencesVar(filter, typeVar) {
+			// the records of this type the edge leads to
+			qrys = append(qrys, &dql.GraphQuery{
+				Attr:   "var",
+				Var:    typeVar,
+				Func:   &dql.Function{Name: "uid", Args: []dql.Arg{{Value: edgeVar}}},
+				Filter: &dql.FilterTree{Func: buildTypeFunc(object.DgraphName())},
+			})
+		}
+		qrys = append(qrys, blocks...)
+		tested = append(tested, &dql.FilterTree{
+			Op:    "and",
+			Child: []*dql.FilterTree{{Func: buildTypeFunc(object.DgraphName())}, filter},
+		})
+	}
+	if open {
+		return nil, nil
+	}
+	if len(shown) > 0 {
+		tested = append(tested, memberTypesFilter(shown))
+	}
+	switch len(tested) {
+	case 0:
+		// no type of the interface is this caller's to read
+		return nil, &dql.FilterTree{Func: &dql.Function{Name: "uid", UID: []uint64{0}}}
+	case 1:
+		return qrys, tested[0]
+	}
+	return qrys, &dql.FilterTree{Op: "or", Child: tested}
+}
+
 // TODO(GRAPHQL-874), Optimise Query rewriting in case of multiple alias with same filter.
 // addSelectionSetFrom adds all the selections from field into q, and returns a list
 // of extra queries needed to satisfy auth requirements
@@ -3831,7 +3924,15 @@ func addSelectionSetFrom(
 		}
 
 		// If RBAC rules are evaluated to `Uncertain` then we add the Auth rules.
-		if rbac == schema.Uncertain {
+		if f.Type().IsInterface() && !shouldBypass && len(f.SelectionSet()) > 0 &&
+			!auth.isWritingAuth && auth.hasAuthRules {
+			// The records the edge leads to are of the types that implement the
+			// interface, and each is held to the rules of its own type, as it is when
+			// the interface is queried at the top.
+			auth.arrival = arrived
+			fieldAuth, authFilter = auth.nestedInterfaceAuth(f.Type())
+			auth.arrival = nil
+		} else if rbac == schema.Uncertain {
 			auth.arrival = arrived
 			fieldAuth, authFilter = auth.rewriteAuthQueries(f.Type())
 			auth.arrival = nil
