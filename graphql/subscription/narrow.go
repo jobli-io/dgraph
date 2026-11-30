@@ -322,6 +322,10 @@ func (p *Poller) narrowOne(msg *InvalidationMessage, bucketID uint64, where buck
 			if !mentioned {
 				return
 			}
+			if pg.untouched(msg.Change) {
+				counted("untouched")
+				return
+			}
 			v = wake
 		}
 		if glog.V(2) {
@@ -353,28 +357,65 @@ func (p *Poller) narrowOne(msg *InvalidationMessage, bucketID uint64, where buck
 	}
 }
 
-// readsAny reports whether the page is known to read one of names: what its GraphQL
-// names, what the store was asked for, and what its rules read.
-func (pg *page) readsAny(names []string) bool {
-	if pg == nil {
+// untouched reports that a change cannot have changed the page's answer although the
+// page cannot be narrowed record by record (its rules are worked out by the store, or
+// its answer shows records it does not name): nothing it wrote is a predicate the
+// page's runs read, rule blocks included, and it made no record of a type the page
+// shows. The answer of a query depends only on what it reads. Not when the change
+// deleted whole records (what was deleted cannot be named) or the page has not run.
+func (pg *page) untouched(c *resolve.Change) bool {
+	// A page whose query is not understood field by field (a custom or lambda field,
+	// whose answer does not come from what the store read) is never left alone here.
+	if pg == nil || pg.shape == nil || !pg.shape.Plain || c == nil || c.Kind == resolve.ChangeDelete ||
+		strings.HasPrefix(c.Unnamed, "the whole of") {
 		return false
 	}
 	pg.mu.Lock()
 	defer pg.mu.Unlock()
-	for _, n := range names {
-		for _, set := range []map[string]struct{}{pg.reads, pg.reverse, pg.ruleReads, pg.ruleInverse} {
-			if _, ok := set[n]; ok {
-				return true
+	if !pg.ran || pg.running > 0 {
+		return false
+	}
+	in := func(set map[string]struct{}, p string) bool { _, ok := set[p]; return ok }
+	reads := func(p string) bool {
+		return in(pg.reads, p) || in(pg.ruleReads, p) || in(pg.reverse, p) || in(pg.ruleInverse, p) ||
+			in(pg.shape.RootReads, p) || in(pg.shape.NestedReads, p)
+	}
+	readsBackwards := func(p string) bool {
+		return in(pg.reverse, p) || in(pg.ruleInverse, p) || in(pg.shape.FilterInverse, p)
+	}
+	if !c.Complete {
+		// the records written are not all named: every predicate written counts
+		for _, p := range c.Written {
+			if reads(p) {
+				return false
 			}
 		}
-		if pg.shape != nil {
-			if _, ok := pg.shape.RootReads[n]; ok {
-				return true
+	} else {
+		// What was written on records that were already there; what was written on a
+		// record made here can only matter to a page that shows that record's type
+		// (below). Shared predicates (Recordable.createdAt) are written on every new
+		// record, and say nothing of which pages it can be in.
+		for _, preds := range c.Subjects {
+			for _, p := range preds {
+				if reads(p) {
+					return false
+				}
 			}
-			if _, ok := pg.shape.NestedReads[n]; ok {
-				return true
+		}
+		// An edge written pointing at a record that was there changes what is read
+		// from that record only against the edge's direction.
+		for _, preds := range c.Objects {
+			for _, p := range preds {
+				if readsBackwards(p) {
+					return false
+				}
 			}
 		}
 	}
-	return false
+	for _, t := range c.NewTypes {
+		if in(pg.shape.RootTypes, t) || in(pg.shape.NestedTypes, t) {
+			return false
+		}
+	}
+	return true
 }

@@ -7,40 +7,60 @@ package edgraph
 
 import (
 	"context"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/dgraph-io/dgraph/v25/dql"
+	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/x"
 )
 
 // SPIKE: what a transaction wrote, said when it commits.
 //
-// The GraphQL layer remembers what a partition's rules say about a caller, and has to
-// forget it when something those rules read is written. It used to learn of writes
-// from GraphQL mutations only, so a write made in DQL (which is how the deployment's
-// own service writes role bindings, often inside a GraphQL mutation's transaction)
-// counted only when the remembered answer lapsed.
+// Two things have to learn of every write: what the GraphQL layer remembers about
+// what a partition's rules say of a caller, and the subscriptions. Both used to learn
+// of GraphQL mutations only, from the GraphQL layer, so a write made in DQL (how the
+// deployment's own service writes statuses and role bindings, often inside a GraphQL
+// mutation's transaction) reached neither.
 //
 // Every write, however it is asked for, comes through doMutate and is committed
-// through doMutate (CommitNow) or CommitOrAbort. So this is where it is noted: by
-// predicate, and by the type of a record that is given one. Not by triple: a mutation
-// of a hundred thousand triples on three predicates notes three names. What is noted
-// is told when the transaction commits, never before: a question asked while the
-// write is still uncommitted reads the old data, and must not outlive the commit.
+// through doMutate (CommitNow) or CommitOrAbort. So this is where it is noted, from
+// the edges once their records are resolved: the predicates and types written, for
+// the first, and which records were made and written to, for the second. It is told
+// when the transaction commits, never before: what is read while the write is still
+// uncommitted is the old data.
+//
+// A GraphQL mutation adds what only it knows (NoteTxnRoots): which records are its
+// roots and of what type.
 //
 // A transaction whose mutations reach one alpha and whose commit reaches another is
-// not seen here (the alpha that commits has nothing noted). Such a write counts when
-// the remembered answers lapse, as every DQL write did before.
+// not seen here (the alpha that commits has nothing noted).
+
+// maxNamedRecords is the most records a transaction is described by, record by
+// record. Past it, it is described by name only: a subscription is then run again if
+// it reads a predicate or type written, as it would be for a record it cannot name.
+const maxNamedRecords = 10000
 
 type txnWrites struct {
-	ns    uint64
-	preds map[string]struct{}
-	types map[string]struct{}
-	all   bool
+	ns      uint64
+	startTs uint64
+	preds   map[string]struct{}
+	types   map[string]struct{}
+	all     bool
 	// dql: some of it was written other than by a GraphQL mutation
 	dql bool
-	at  time.Time
+
+	made              map[uint64]struct{}
+	subjects, objects map[uint64][]string
+	unnamed           string
+
+	roots     []uint64
+	rootTypes []string
+	isDelete  bool
+
+	at time.Time
 }
 
 var openWrites = struct {
@@ -55,72 +75,168 @@ const openWritesKept = 10 * time.Minute
 
 const typePredicate = "dgraph.type"
 
-// writesOf adds to w what the mutations write.
-func (w *txnWrites) add(gmuList []*dql.Mutation) {
-	for _, gmu := range gmuList {
-		if gmu == nil {
+func newTxnWrites(ns uint64) *txnWrites {
+	return &txnWrites{ns: ns, preds: make(map[string]struct{}), types: make(map[string]struct{}),
+		made: make(map[uint64]struct{}), subjects: make(map[uint64][]string),
+		objects: make(map[uint64][]string), at: time.Now()}
+}
+
+func putPred(m map[uint64][]string, uid uint64, pred string) {
+	preds := m[uid]
+	// a record is written a few predicates at a time: a scan is cheaper than a set
+	for _, p := range preds {
+		if p == pred {
+			return
+		}
+	}
+	m[uid] = append(preds, pred)
+}
+
+// add takes in the edges of one mutation, once their records are resolved, and the
+// records the store made for it.
+func (w *txnWrites) add(edges []*pb.DirectedEdge, newUids map[string]uint64) {
+	for _, uid := range newUids {
+		w.made[uid] = struct{}{}
+	}
+	for _, e := range edges {
+		if e == nil {
 			continue
 		}
-		for _, nq := range gmu.Set {
-			if nq.Predicate == typePredicate {
-				if t := nq.GetObjectValue().GetStrVal(); t != "" {
-					w.types[t] = struct{}{}
-				}
-				continue
+		pred := e.Attr
+		switch {
+		case pred == x.Star:
+			// everything the record has: what that was is not in the request
+			w.all = true
+			if w.unnamed == "" {
+				w.unnamed = "the whole of " + hexUID(e.Entity) + " deleted"
 			}
-			w.preds[nq.Predicate] = struct{}{}
-		}
-		for _, nq := range gmu.Del {
-			switch {
-			case nq.Predicate == x.Star:
-				// everything the record has: what that was is not in the request
+			continue
+		case pred == typePredicate:
+			if t := string(e.Value); t != "" && t != x.Star {
+				w.types[t] = struct{}{}
+			} else {
 				w.all = true
-			case nq.Predicate == typePredicate:
-				if t := nq.GetObjectValue().GetStrVal(); t != "" && t != x.Star {
-					w.types[t] = struct{}{}
-				} else {
-					w.all = true
-				}
-			default:
-				w.preds[nq.Predicate] = struct{}{}
 			}
+		default:
+			w.preds[pred] = struct{}{}
+		}
+		if w.unnamed != "" {
+			continue
+		}
+		if _, isNew := w.made[e.Entity]; !isNew && e.Entity != 0 && pred != typePredicate {
+			putPred(w.subjects, e.Entity, pred)
+		}
+		if e.ValueId != 0 {
+			if _, isNew := w.made[e.ValueId]; !isNew {
+				putPred(w.objects, e.ValueId, pred)
+			}
+		}
+		if len(w.subjects)+len(w.objects)+len(w.made) > maxNamedRecords {
+			w.unnamed = "more than " + strconv.Itoa(maxNamedRecords) + " records written"
+			w.subjects, w.objects = nil, nil
 		}
 	}
 }
 
-func newTxnWrites(ns uint64) *txnWrites {
-	return &txnWrites{ns: ns, preds: make(map[string]struct{}), types: make(map[string]struct{}), at: time.Now()}
+func hexUID(uid uint64) string { return "0x" + strconv.FormatUint(uid, 16) }
+
+func sortedNames(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (w *txnWrites) tell() {
 	if w == nil {
 		return
 	}
-	preds := make([]string, 0, len(w.preds))
-	for p := range w.preds {
-		preds = append(preds, p)
+	t := &x.CommittedTxn{Namespace: w.ns, StartTs: w.startTs, Preds: sortedNames(w.preds), Types: sortedNames(w.types),
+		All: w.all, DQL: w.dql, Unnamed: w.unnamed, Roots: w.roots, RootTypes: w.rootTypes, Delete: w.isDelete}
+	if w.unnamed == "" {
+		t.New = make([]uint64, 0, len(w.made))
+		for uid := range w.made {
+			t.New = append(t.New, uid)
+		}
+		t.Subjects, t.Objects = w.subjects, w.objects
 	}
-	types := make([]string, 0, len(w.types))
-	for t := range w.types {
-		types = append(types, t)
-	}
-	x.NoteCommittedWrites(w.ns, preds, types, w.all, w.dql)
+	x.NoteCommittedTxn(t)
 }
 
-// noteMutation records what a mutation wrote. committed says the same request
-// committed it; otherwise it is kept until the transaction commits or is dropped.
-// fromDQL says the mutation did not come from a GraphQL mutation.
-func noteMutation(ns, startTs uint64, gmuList []*dql.Mutation, committed, fromDQL bool) {
-	if !x.CommittedWritesNoted() || len(gmuList) == 0 {
+// summarize describes one mutation's edges, taken before the store applies them (it
+// may rewrite them). Nil when nobody is listening.
+func summarize(ns uint64, edges []*pb.DirectedEdge, newUids map[string]uint64) *txnWrites {
+	if !x.CommittedWritesNoted() || len(edges) == 0 {
+		return nil
+	}
+	w := newTxnWrites(ns)
+	w.add(edges, newUids)
+	return w
+}
+
+// merge adds what another mutation of the same transaction wrote.
+func (w *txnWrites) merge(o *txnWrites) {
+	for k := range o.preds {
+		w.preds[k] = struct{}{}
+	}
+	for k := range o.types {
+		w.types[k] = struct{}{}
+	}
+	w.all = w.all || o.all
+	w.dql = w.dql || o.dql
+	if w.unnamed == "" {
+		w.unnamed = o.unnamed
+	}
+	if w.unnamed != "" {
+		w.subjects, w.objects = nil, nil
 		return
 	}
+	for uid := range o.made {
+		w.made[uid] = struct{}{}
+		// a record made later in the transaction was not there before
+		delete(w.subjects, uid)
+		delete(w.objects, uid)
+	}
+	for uid, preds := range o.subjects {
+		if _, isNew := w.made[uid]; isNew {
+			continue
+		}
+		for _, p := range preds {
+			putPred(w.subjects, uid, p)
+		}
+	}
+	for uid, preds := range o.objects {
+		if _, isNew := w.made[uid]; isNew {
+			continue
+		}
+		for _, p := range preds {
+			putPred(w.objects, uid, p)
+		}
+	}
+	if len(w.subjects)+len(w.objects)+len(w.made) > maxNamedRecords {
+		w.unnamed = "more than " + strconv.Itoa(maxNamedRecords) + " records written"
+		w.subjects, w.objects = nil, nil
+	}
+}
+
+// noteMutation records what a mutation wrote (part, from summarize). committed says
+// the same request committed it; otherwise it is kept until the transaction commits
+// or is dropped. fromDQL says the mutation did not come from a GraphQL mutation.
+func noteMutation(ns, startTs uint64, part *txnWrites, committed, fromDQL bool) {
+	if part == nil {
+		return
+	}
+	part.dql = part.dql || fromDQL
+	part.startTs = startTs
 	if committed {
 		w := takeOpenWrites(startTs)
 		if w == nil {
-			w = newTxnWrites(ns)
+			w = part
+		} else {
+			w.merge(part)
 		}
-		w.add(gmuList)
-		w.dql = w.dql || fromDQL
 		w.tell()
 		return
 	}
@@ -129,13 +245,11 @@ func noteMutation(ns, startTs uint64, gmuList []*dql.Mutation, committed, fromDQ
 	}
 	openWrites.Lock()
 	defer openWrites.Unlock()
-	w := openWrites.byStart[startTs]
-	if w == nil {
-		w = newTxnWrites(ns)
-		openWrites.byStart[startTs] = w
+	if w, ok := openWrites.byStart[startTs]; ok {
+		w.merge(part)
+	} else {
+		openWrites.byStart[startTs] = part
 	}
-	w.add(gmuList)
-	w.dql = w.dql || fromDQL
 	if now := time.Now(); now.Sub(openWrites.swept) > time.Minute {
 		openWrites.swept = now
 		for ts, o := range openWrites.byStart {
@@ -144,6 +258,24 @@ func noteMutation(ns, startTs uint64, gmuList []*dql.Mutation, committed, fromDQ
 			}
 		}
 	}
+}
+
+// noteTxnRoots is what a GraphQL mutation says of itself before it commits.
+func noteTxnRoots(startTs uint64, roots []string, types []string, isDelete bool) {
+	openWrites.Lock()
+	defer openWrites.Unlock()
+	w, ok := openWrites.byStart[startTs]
+	if !ok {
+		// nothing was written in the transaction: nothing to tell
+		return
+	}
+	for _, r := range roots {
+		if uid, err := strconv.ParseUint(strings.TrimPrefix(r, "0x"), 16, 64); err == nil {
+			w.roots = append(w.roots, uid)
+		}
+	}
+	w.rootTypes = append(w.rootTypes, types...)
+	w.isDelete = w.isDelete || isDelete
 }
 
 func takeOpenWrites(startTs uint64) *txnWrites {
@@ -170,4 +302,8 @@ func noteTxnEnd(startTs uint64, committed bool) {
 func fromGraphQL(ctx context.Context) bool {
 	is, _ := ctx.Value(IsGraphql).(bool)
 	return is
+}
+
+func init() {
+	x.SetTxnRootsNoter(noteTxnRoots)
 }

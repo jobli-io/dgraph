@@ -872,6 +872,13 @@ func (mr *dgraphResolver) rewriteAndExecute(
 		}
 	}
 
+	// What only this layer knows, told to the transaction before it commits: which
+	// records are the mutation's roots, and of what type (edgraph/committed_writes.go).
+	if typ := mutation.MutatedType(); typ != nil {
+		x.NoteTxnRoots(mutResp.Txn.GetStartTs(),
+			mr.mutationRewriter.MutatedRootUIDs(mutation, mutResp.GetUids(), result),
+			[]string{typ.Name(), typ.DgraphName()}, mutation.MutationType() == schema.DeleteMutation)
+	}
 	txnCtx, err := mr.executor.CommitOrAbort(ctx, mutResp.Txn)
 	if err != nil {
 		return emptyResult(
@@ -948,7 +955,8 @@ func (mr *dgraphResolver) rewriteAndExecute(
 		Err:        schema.PrependPath(queryErrs, mutation.ResponseName()),
 		Extensions: ext,
 		Change: facts.change(mutation,
-			mr.mutationRewriter.MutatedRootUIDs(mutation, mutResp.GetUids(), result), result),
+			mr.mutationRewriter.MutatedRootUIDs(mutation, mutResp.GetUids(), result), result).
+			startedAt(mutResp.Txn.GetStartTs()),
 	}, resolverSucceeded
 }
 

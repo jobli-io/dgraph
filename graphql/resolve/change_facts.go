@@ -64,6 +64,8 @@ type Change struct {
 	// can be concluded from the lists above. Unnamed says what it could not name.
 	Complete bool   `json:"complete,omitempty"`
 	Unnamed  string `json:"unnamed,omitempty"`
+	// StartTs is the transaction's that wrote it.
+	StartTs uint64 `json:"start_ts,omitempty"`
 }
 
 // changeReader gathers a Change over the upserts of one mutation.
@@ -78,7 +80,7 @@ type changeReader struct {
 
 // newChangeReader returns nil when nobody is listening, and every method is safe on nil.
 func newChangeReader(m schema.Mutation) *changeReader {
-	if !changeFacts.Load() || InvalidationFunc == nil || m.MutationType() == schema.DeleteMutation {
+	if !changeFacts.Load() || InvalidationFunc == nil || !shadowAccount() || m.MutationType() == schema.DeleteMutation {
 		return nil
 	}
 	return newReader()
@@ -275,3 +277,14 @@ func existing(uids []string, made map[string]struct{}) []string {
 	}
 	return out
 }
+
+// startedAt names the transaction that wrote the change.
+func (c *Change) startedAt(startTs uint64) *Change {
+	if c != nil {
+		c.StartTs = startTs
+	}
+	return c
+}
+
+// newChangeReader is only used for the shadow account (SubscriptionCompare).
+func shadowAccount() bool { return SubscriptionCompare }

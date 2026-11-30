@@ -240,18 +240,14 @@ func adminSubscriptionInvalidateHandler(w http.ResponseWriter, r *http.Request) 
 	broker := subscription.GetBroker()
 	if msg.FromHere() {
 		// our own message, sent back by our own broadcast: it was handled when published
-	} else if msg.Writes != nil {
-		// what another alpha committed in a partition: forget what it can have changed
-		if msg.HasNamespace {
+	} else if msg.Shadow {
+		// another alpha's comparison account: its own business
+	} else if clusterBroker, ok := broker.(*subscription.NativeClusterBroker); ok {
+		// what another alpha committed: forget what it can have changed, and let the
+		// subscriptions here hear of it
+		if msg.Writes != nil && msg.HasNamespace {
 			resolve.NotePeerWrites(msg.Namespace, msg.Writes)
 		}
-		if msg.Writes.DQL {
-			// and the subscriptions here hear of a write made in DQL
-			if clusterBroker, ok := broker.(*subscription.NativeClusterBroker); ok {
-				clusterBroker.PublishLocally(&msg)
-			}
-		}
-	} else if clusterBroker, ok := broker.(*subscription.NativeClusterBroker); ok {
 		clusterBroker.PublishLocally(&msg)
 	} else {
 		_ = broker.Publish(r.Context(), &msg)

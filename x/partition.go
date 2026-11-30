@@ -272,25 +272,66 @@ func PartitionHeaderResolver(ctx context.Context) (context.Context, error) {
 	return AttachNamespace(ctx, ns), nil
 }
 
-// ruleWriteNoter is told what a committed transaction wrote in a namespace: the
-// predicates, the types of the records it made (or took a type from), and all when
-// it could not be said record by record (a delete of everything a record has). dql
-// says some of it was written other than by a GraphQL mutation, which reports itself
-// to subscriptions record by record and these writes do not. The
-// GraphQL layer sets it, to forget what it remembered about callers that such a write
-// can have changed (graphql/resolve). It is here because the transaction layer
-// (edgraph) cannot import that package.
-var ruleWriteNoter func(ns uint64, preds, types []string, all, dql bool)
+// CommittedTxn is what one committed transaction wrote in a namespace, as the
+// transaction layer (edgraph) saw it: by name, for whatever remembers answers that a
+// write can change, and record by record, for the subscriptions. It is passed to the
+// GraphQL layer through a hook because edgraph cannot import that package.
+type CommittedTxn struct {
+	Namespace uint64
+	// StartTs is the transaction's, which names it.
+	StartTs uint64
+	// Preds are the predicates written; Types the dgraph.type values given or taken.
+	Preds, Types []string
+	// All: something was written that cannot be named (a whole record deleted).
+	All bool
+	// DQL: some of it was written other than by a GraphQL mutation.
+	DQL bool
 
-// SetRuleWriteNoter sets the function NoteCommittedWrites calls.
-func SetRuleWriteNoter(f func(ns uint64, preds, types []string, all, dql bool)) { ruleWriteNoter = f }
+	// The records. New are the records the transaction made. Subjects are the records
+	// that were there before and were written to, with the predicates written on each;
+	// Objects the records an edge written points at, with the edge's predicate. The
+	// predicates of a record are in no particular order.
+	New               []uint64
+	Subjects, Objects map[uint64][]string
+	// Unnamed, when set, says the records could not all be named (too many of them,
+	// or a whole record deleted): nothing can be concluded record by record.
+	Unnamed string
 
-// NoteCommittedWrites reports what a committed transaction wrote in ns.
-func NoteCommittedWrites(ns uint64, preds, types []string, all, dql bool) {
-	if f := ruleWriteNoter; f != nil && (all || len(preds) > 0 || len(types) > 0) {
-		f(ns, preds, types, all, dql)
+	// What a GraphQL mutation said of itself (NoteTxnRoots): the records of the mutated
+	// type it made or matched, the names of that type, and whether it was a delete.
+	Roots     []uint64
+	RootTypes []string
+	Delete    bool
+}
+
+var committedTxnNoter func(*CommittedTxn)
+
+// SetCommittedTxnNoter sets the function NoteCommittedTxn calls.
+func SetCommittedTxnNoter(f func(*CommittedTxn)) { committedTxnNoter = f }
+
+// NoteCommittedTxn reports what a committed transaction wrote.
+func NoteCommittedTxn(t *CommittedTxn) {
+	if f := committedTxnNoter; f != nil && t != nil {
+		f(t)
 	}
 }
 
 // CommittedWritesNoted reports whether anyone is listening.
-func CommittedWritesNoted() bool { return ruleWriteNoter != nil }
+func CommittedWritesNoted() bool { return committedTxnNoter != nil }
+
+var txnRootsNoter func(startTs uint64, roots []string, types []string, isDelete bool)
+
+// SetTxnRootsNoter sets the function NoteTxnRoots calls (the transaction layer's).
+func SetTxnRootsNoter(f func(startTs uint64, roots []string, types []string, isDelete bool)) {
+	txnRootsNoter = f
+}
+
+// NoteTxnRoots is how a GraphQL mutation tells the transaction it runs in, before it
+// commits, which records are its roots and of what type: what the transaction layer
+// cannot tell from the triples, and what lets a subscription that cannot hold such a
+// record be left alone.
+func NoteTxnRoots(startTs uint64, roots []string, types []string, isDelete bool) {
+	if f := txnRootsNoter; f != nil && startTs != 0 {
+		f(startTs, roots, types, isDelete)
+	}
+}

@@ -38,10 +38,12 @@ type InvalidationMessage struct {
 	Change *resolve.Change `json:"change,omitempty"`
 	// Origin names the alpha that published the message.
 	Origin string `json:"origin,omitempty"`
-	// Writes, when set, is what was committed in the partition: an alpha that takes
-	// the message forgets what it remembered about callers by it
-	// (resolve/partition_writes.go). Such a message names no record.
+	// Writes is what was committed in the partition, by name: an alpha that takes the
+	// message forgets what it remembered about callers by it (resolve/partition_writes.go).
 	Writes *resolve.CommittedWrites `json:"writes,omitempty"`
+	// Shadow: the GraphQL layer's own account of a mutation, only compared with the
+	// commit layer's (resolve.SubscriptionCompare). It is never sent to another alpha.
+	Shadow bool `json:"shadow,omitempty"`
 }
 
 // origin names this process. An alpha whose peers are on its own host (addresses it

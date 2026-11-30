@@ -153,6 +153,7 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 			Scope:        inv.Scope,
 			Change:       inv.Change,
 			Writes:       inv.Writes,
+			Shadow:       inv.Shadow,
 		})
 	}
 
@@ -161,12 +162,11 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 
 // OnInvalidate is the broker callback. It routes incoming invalidations to the correct poll buckets.
 func (p *Poller) OnInvalidate(msg *InvalidationMessage) {
-	if msg.Writes != nil {
-		// What was committed, by name. A GraphQL mutation also reports itself record by
-		// record (below); a write made in DQL does not, and is woken for here.
-		if msg.Writes.DQL {
-			p.wakeByName(msg)
-		}
+	if resolve.SubscriptionCompare {
+		p.compare(msg)
+	}
+	if msg.Shadow {
+		// the GraphQL layer's account, kept only to be compared
 		return
 	}
 	holding, mentioning := p.dependencyReg.AffectedBuckets(msg.UIDs, msg.Types, msg.Predicates)
@@ -850,39 +850,5 @@ func (p *Poller) dropScope(bucketID uint64) {
 		if len(in) == 0 {
 			delete(p.bucketsIn, where.ns)
 		}
-	}
-}
-
-// wakeByName runs again the subscriptions a write made in DQL can have changed: those of
-// its namespace (and those whose namespace is not known) that read something it wrote,
-// by name. Such a write says what it wrote by predicate and type, not by record, so
-// nothing finer can be concluded; a write that could not be named wakes them all.
-func (p *Poller) wakeByName(msg *InvalidationMessage) {
-	w := msg.Writes
-	_, mentioning := p.dependencyReg.AffectedBuckets(nil, w.Names, w.Names)
-	mentioned := make(map[uint64]struct{}, len(mentioning))
-	for _, b := range mentioning {
-		mentioned[b] = struct{}{}
-	}
-
-	p.RLock()
-	defer p.RUnlock()
-	consider := func(bucketID uint64) {
-		if _, ok := mentioned[bucketID]; ok || w.All || p.bucketScope[bucketID].page.readsAny(w.Names) {
-			counted("dql")
-			p.trigger(bucketID, msg)
-		}
-	}
-	if !msg.HasNamespace {
-		for bucketID := range p.bucketScope {
-			consider(bucketID)
-		}
-		return
-	}
-	for bucketID := range p.bucketsIn[msg.Namespace] {
-		consider(bucketID)
-	}
-	for bucketID := range p.bucketsAnywhere {
-		consider(bucketID)
 	}
 }

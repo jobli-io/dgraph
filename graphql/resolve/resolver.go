@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -853,10 +854,18 @@ type Invalidation struct {
 	Scope                   map[string]string
 	// Change is what the mutation wrote, when it could say (see change_facts.go).
 	Change *Change
-	// Writes, when set, is the whole message: what was committed in the partition,
-	// for the other alphas to forget by (partition_writes.go).
+	// Writes is what was committed, by name: for the other alphas to forget what they
+	// remember about callers by (partition_writes.go).
 	Writes *CommittedWrites
+	// Shadow: the GraphQL layer's own account of a mutation, kept only to be compared
+	// with the commit layer's (SubscriptionCompare); nothing is run for it.
+	Shadow bool
 }
+
+// SubscriptionCompare turns on the comparison of the GraphQL layer's account of each
+// mutation with the commit layer's (DGRAPH_SUBSCRIPTION_COMPARE=1). For trying the
+// commit layer's path; off, the GraphQL layer publishes nothing.
+var SubscriptionCompare = os.Getenv("DGRAPH_SUBSCRIPTION_COMPARE") == "1"
 
 // invalidationScope returns the claims that say which scope a record of the type m
 // changed is in, with the caller's value of each. Nil if the type carries no rule,
@@ -929,7 +938,9 @@ func extractUIDs(data []byte) []string {
 }
 
 func triggerMutationInvalidation(ctx context.Context, m schema.Mutation, data []byte, change *Change) {
-	if InvalidationFunc == nil {
+	// The commit layer tells the subscriptions of every write (partition_writes.go).
+	// This account is only kept to be compared with it.
+	if InvalidationFunc == nil || !SubscriptionCompare || change == nil {
 		return
 	}
 
@@ -959,7 +970,7 @@ func triggerMutationInvalidation(ctx context.Context, m schema.Mutation, data []
 	commitTs := uint64(time.Now().UnixNano())
 
 	inv := Invalidation{UIDs: uids, Types: types, Predicates: predicates, CommitTs: commitTs,
-		Scope: invalidationScope(ctx, m), Change: change}
+		Scope: invalidationScope(ctx, m), Change: change, Shadow: true}
 	if ns, err := x.ExtractNamespace(ctx); err == nil {
 		inv.Namespace, inv.HasNamespace = ns, true
 	}

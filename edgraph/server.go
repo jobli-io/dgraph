@@ -682,6 +682,8 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 	if err := validateMutation(ctx, edges); err != nil {
 		return err
 	}
+	// what this mutation writes, taken before the store applies it (committed_writes.go)
+	written := summarize(ns, edges, newUids)
 
 	qc.span.AddEvent("Applying mutations",
 		trace.WithAttributes(attribute.String("m", fmt.Sprintf("%+v", m))))
@@ -706,7 +708,7 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 		}
 		if err == nil {
 			// kept until the transaction commits (committed_writes.go)
-			noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, false, !fromGraphQL(ctx))
+			noteMutation(ns, resp.Txn.GetStartTs(), written, false, !fromGraphQL(ctx))
 		}
 
 		return err
@@ -748,7 +750,7 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 
 		return err
 	}
-	noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, true, !fromGraphQL(ctx))
+	noteMutation(ns, resp.Txn.GetStartTs(), written, true, !fromGraphQL(ctx))
 
 	// CommitNow was true, no need to send keys.
 	resp.Txn.Keys = resp.Txn.Keys[:0]

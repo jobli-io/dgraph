@@ -95,29 +95,36 @@ func TestAChangeIsPutToTheBucketsItCanReach(t *testing.T) {
 	}
 }
 
-// A write made in DQL reports nothing record by record. It wakes, by name, the
-// subscriptions of its namespace that read what it wrote, and no others.
-func TestAWriteMadeInDQLWakesTheSubscriptionsThatReadIt(t *testing.T) {
+// A message from the commit layer, for a write made in DQL, decides as a GraphQL
+// mutation's did: a subscription is run if it holds a record written on a predicate it
+// reads, and left alone otherwise.
+func TestACommitLayerMessageIsNarrowed(t *testing.T) {
+	was, wasRouting := changeNarrowing.Load(), scopeRouting.Load()
+	changeNarrowing.Store(true)
+	scopeRouting.Store(true) // as a deployment runs
+	defer func() { changeNarrowing.Store(was); scopeRouting.Store(wasRouting) }()
+
 	p := &Poller{bucketScope: make(map[uint64]bucketScope), dependencyReg: NewDependencyRegistry(),
 		activePollers: make(map[uint64]chan *TriggerPayload)}
-	file := func(id, ns uint64, hasNs bool, reads ...string) {
-		pg := &page{reads: set(reads...)}
-		p.setScope(id, bucketScope{ns: ns, hasNs: hasNs, page: pg})
+	notes := pageOf(t, notesOfOwner)
+	other := pageOf(t, notesOfOwner)
+	file := func(id, ns uint64, pg *page, holds string) {
+		key := subKey{bucketID: id, subID: 1}
+		p.dependencyReg.subTypes[key] = map[string]struct{}{}
+		p.dependencyReg.subUIDs[key] = map[string]struct{}{}
+		p.dependencyReg.subPredicates[key] = map[string]struct{}{}
+		p.dependencyReg.Mention(id, 1, set("Note"))
+		if holds != "" {
+			p.dependencyReg.addUIDDep(key, holds)
+		}
+		p.setScope(id, bucketScope{ns: ns, hasNs: true, page: pg})
 		p.activePollers[id] = make(chan *TriggerPayload, 4)
 	}
-	file(1, 7, true, "User.status")       // reads it, same namespace
-	file(2, 7, true, "Candidate.summary") // reads something else
-	file(3, 8, true, "User.status")       // reads it, another namespace
-	file(4, 0, false, "User.status")      // reads it, namespace not known
-	// a registered subscriber of bucket 5, filed under a type it mentions
-	key := subKey{bucketID: 5, subID: 1}
-	p.dependencyReg.subTypes[key] = map[string]struct{}{}
-	p.dependencyReg.subUIDs[key] = map[string]struct{}{}
-	p.dependencyReg.subPredicates[key] = map[string]struct{}{}
-	p.dependencyReg.Mention(5, 1, set("Binding"))
-	file(5, 7, true) // mentions a type a record was made of
+	file(1, 7, notes, "0x51")                   // holds the note written
+	file(2, 7, other, "0x99")                   // holds another note
+	file(3, 8, pageOf(t, notesOfOwner), "0x77") // another workspace's notes panel
 	woken := func() (ids []uint64) {
-		for id := uint64(1); id <= 5; id++ {
+		for id := uint64(1); id <= 3; id++ {
 			if len(p.activePollers[id]) > 0 {
 				<-p.activePollers[id]
 				ids = append(ids, id)
@@ -125,22 +132,101 @@ func TestAWriteMadeInDQLWakesTheSubscriptionsThatReadIt(t *testing.T) {
 		}
 		return ids
 	}
-	at := func(w *resolve.CommittedWrites) *InvalidationMessage {
-		return &InvalidationMessage{Namespace: 7, HasNamespace: true, Writes: w}
+	msg := &InvalidationMessage{Namespace: 7, HasNamespace: true, UIDs: []string{"0x51"},
+		Types: []string{"Note"}, Predicates: []string{"Note.text"},
+		Change: &resolve.Change{Kind: resolve.ChangeUpdate, Complete: true, Written: []string{"Note.text"},
+			Subjects: map[string][]string{"0x51": {"Note.text"}}}}
+	p.OnInvalidate(msg)
+	if got := fmt.Sprint(woken()); got != "[1]" {
+		t.Fatalf("woken %s, want [1]", got)
 	}
+}
 
-	p.OnInvalidate(at(&resolve.CommittedWrites{Names: []string{"User.status", "Binding"}, DQL: true}))
-	if got := fmt.Sprint(woken()); got != "[1 4 5]" {
-		t.Fatalf("woken %s, want [1 4 5]", got)
+// The comparison of the two accounts of one transaction: the same, or the commit
+// layer runs more, or it misses one the GraphQL layer ran.
+func TestTheTwoAccountsAreCompared(t *testing.T) {
+	p := &Poller{bucketScope: make(map[uint64]bucketScope), dependencyReg: NewDependencyRegistry(),
+		activePollers: make(map[uint64]chan *TriggerPayload)}
+	for id := uint64(1); id <= 2; id++ {
+		key := subKey{bucketID: id, subID: 1}
+		p.dependencyReg.subTypes[key] = map[string]struct{}{}
+		p.dependencyReg.subUIDs[key] = map[string]struct{}{}
+		p.dependencyReg.subPredicates[key] = map[string]struct{}{}
+		p.setScope(id, bucketScope{ns: 7, hasNs: true})
+		p.activePollers[id] = make(chan *TriggerPayload, 4)
 	}
-	// written by a GraphQL mutation: it reported itself record by record already
-	p.OnInvalidate(at(&resolve.CommittedWrites{Names: []string{"User.status"}}))
-	if got := woken(); len(got) != 0 {
-		t.Fatalf("woken %v by a GraphQL mutation's note", got)
+	p.dependencyReg.Mention(1, 1, set("Note"))
+	p.dependencyReg.Mention(2, 1, set("Job"))
+	account := func(ts uint64, shadow bool, types ...string) *InvalidationMessage {
+		return &InvalidationMessage{Namespace: 7, HasNamespace: true, Types: types, Shadow: shadow,
+			Change: &resolve.Change{StartTs: ts}}
 	}
-	// a write that could not be named wakes every subscription it can reach
-	p.OnInvalidate(at(&resolve.CommittedWrites{All: true, DQL: true}))
-	if got := fmt.Sprint(woken()); got != "[1 2 4 5]" {
-		t.Fatalf("woken %s, want [1 2 4 5]", got)
+	same, more, missed := ComparedSame.Load(), ComparedMore.Load(), ComparedMissed.Load()
+
+	p.compare(account(1, true, "Note"))
+	p.compare(account(1, false, "Note"))
+	p.compare(account(2, false, "Note", "Job"))
+	p.compare(account(2, true, "Note"))
+	p.compare(account(3, true, "Note", "Job"))
+	p.compare(account(3, false, "Job"))
+
+	if ComparedSame.Load()-same != 1 || ComparedMore.Load()-more != 1 || ComparedMissed.Load()-missed != 1 {
+		t.Fatalf("same %d, more %d, missed %d; want 1 each",
+			ComparedSame.Load()-same, ComparedMore.Load()-more, ComparedMissed.Load()-missed)
+	}
+	for _, ch := range p.activePollers {
+		if len(ch) != 0 {
+			t.Fatal("comparing ran a subscription")
+		}
+	}
+}
+
+// A page the store has to work out the rules of is left alone when nothing it reads was
+// written, and run when something it reads was, or a record of a type it shows was made.
+func TestAPageThatCannotBeNarrowedIsLeftAloneWhenNothingItReadsWasWritten(t *testing.T) {
+	pg := pageOf(t, notesOfOwner, "Conversation.participants")
+	pg.ruled = true
+	update := func(written ...string) *resolve.Change {
+		// written on a record that was there
+		return &resolve.Change{Kind: resolve.ChangeUpdate, Complete: true, Written: written,
+			Subjects: map[string][]string{"0x99": written}}
+	}
+	if !pg.untouched(update("Recordable.createdBy", "Task.title")) {
+		t.Fatal("nothing it reads was written: it can be left alone")
+	}
+	if pg.untouched(update("Note.text")) {
+		t.Fatal("its GraphQL reads Note.text")
+	}
+	if pg.untouched(update("Conversation.participants")) {
+		t.Fatal("a rule of it read Conversation.participants")
+	}
+	made := update("Task.title")
+	made.NewTypes = []string{"Note"}
+	if pg.untouched(made) {
+		t.Fatal("a note was made: a list of notes can gain it")
+	}
+	if pg.untouched(&resolve.Change{Kind: resolve.ChangeDelete, Complete: false}) {
+		t.Fatal("whole records deleted: what was deleted cannot be named")
+	}
+	custom := pageOf(t, notesOfOwner)
+	custom.shape.Plain = false
+	if custom.untouched(update("Task.title")) {
+		t.Fatal("a page not understood field by field is never left alone")
+	}
+	// a task made with the shared predicates a note page also reads: not a note
+	task := &resolve.Change{Kind: resolve.ChangeAdd, Complete: true, Written: []string{"Note.text", "Task.title"},
+		New: []string{"0x50"}, NewTypes: []string{"Task"}}
+	if !pg.untouched(task) {
+		t.Fatal("what was written on a new task cannot change a page of notes")
+	}
+	unnamed := update("Note.text")
+	unnamed.Complete, unnamed.Subjects = false, nil
+	if pg.untouched(unnamed) {
+		t.Fatal("records not named: every predicate written counts")
+	}
+	fresh := pageOf(t, notesOfOwner)
+	fresh.ran = false
+	if fresh.untouched(update("Task.title")) {
+		t.Fatal("a page that has not run has read nothing yet")
 	}
 }

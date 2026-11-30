@@ -9,27 +9,25 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/dgraph-io/dgo/v250/protos/api"
-
-	"github.com/dgraph-io/dgraph/v25/dql"
+	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/x"
 )
 
-// What noting a mutation costs, by its size: it is one map insert for each triple, and
-// what is told is the distinct predicates, however many triples there were.
+// What noting a mutation costs, by its size: names and records, twelve predicates on
+// each record, as a batch of candidates would write.
 func BenchmarkNoteMutation(b *testing.B) {
-	x.SetRuleWriteNoter(func(uint64, []string, []string, bool, bool) {})
-	defer x.SetRuleWriteNoter(nil)
-	for _, n := range []int{10, 1000, 100000} {
-		set := make([]*api.NQuad, n)
-		for i := range set {
-			set[i] = &api.NQuad{Subject: fmt.Sprintf("_:r%d", i/12), Predicate: fmt.Sprintf("Candidate.field%d", i%12),
-				ObjectValue: &api.Value{Val: &api.Value_StrVal{StrVal: "v"}}}
+	x.SetCommittedTxnNoter(func(*x.CommittedTxn) {})
+	defer x.SetCommittedTxnNoter(nil)
+	for _, n := range []int{12, 1200, 120000} {
+		edges := make([]*pb.DirectedEdge, n)
+		for i := range edges {
+			edges[i] = &pb.DirectedEdge{Entity: uint64(0x100 + i/12), Attr: fmt.Sprintf("Candidate.field%d", i%12),
+				Value: []byte("v"), Op: pb.DirectedEdge_SET}
 		}
-		gmu := []*dql.Mutation{{Set: set}}
 		b.Run(fmt.Sprintf("%d triples", n), func(b *testing.B) {
+			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				noteMutation(7, 0, gmu, true, true)
+				noteMutation(7, 0, summarize(7, edges, nil), true, true)
 			}
 		})
 	}

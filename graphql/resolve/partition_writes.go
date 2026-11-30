@@ -8,6 +8,9 @@ package resolve
 import (
 	"context"
 	"regexp"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -81,10 +84,6 @@ func GrantsEpoch(ns uint64) uint64 { return grantsEpoch(ns) }
 type CommittedWrites struct {
 	Names []string `json:"names,omitempty"`
 	All   bool     `json:"all,omitempty"`
-	// DQL: some of it was written other than by a GraphQL mutation. A GraphQL mutation
-	// tells subscriptions what it wrote record by record; these writes are told to them
-	// here, by name, and nowhere else.
-	DQL bool `json:"dql,omitempty"`
 }
 
 func notePartitionWrites(ns uint64, names []string, all bool) {
@@ -221,69 +220,96 @@ func (c *readsCollector) Read() (names []string, coarse bool) {
 	return names, c.coarse
 }
 
-// Telling the other alphas. What is noted here within a short while is sent as one
-// message for each partition, so a burst of writes is a few messages and not one each.
-
-const peerWritesEvery = 25 * time.Millisecond
-
-var peerWrites = struct {
-	sync.Mutex
-	pending map[uint64]*CommittedWrites
-	armed   bool
-}{pending: make(map[uint64]*CommittedWrites)}
-
-func tellPeers(ns uint64, names []string, all, dql bool) {
-	if InvalidationFunc == nil {
-		return
-	}
-	peerWrites.Lock()
-	p := peerWrites.pending[ns]
-	if p == nil {
-		p = &CommittedWrites{}
-		peerWrites.pending[ns] = p
-	}
-	p.All = p.All || all
-	p.DQL = p.DQL || dql
-	if !p.All {
-		p.Names = append(p.Names, names...)
-	} else {
-		p.Names = nil
-	}
-	arm := !peerWrites.armed
-	peerWrites.armed = true
-	peerWrites.Unlock()
-	if arm {
-		time.AfterFunc(peerWritesEvery, flushPeerWrites)
-	}
-}
-
-func flushPeerWrites() {
-	peerWrites.Lock()
-	pending := peerWrites.pending
-	peerWrites.pending = make(map[uint64]*CommittedWrites)
-	peerWrites.armed = false
-	peerWrites.Unlock()
-	f := InvalidationFunc
-	if f == nil {
-		return
-	}
-	for ns, w := range pending {
-		f(Invalidation{Namespace: ns, HasNamespace: true, Writes: w})
-	}
-}
-
-// noteCommittedWrites is what the transaction layer calls when a transaction commits
-// on this alpha (x.SetRuleWriteNoter).
-func noteCommittedWrites(ns uint64, preds, types []string, all, dql bool) {
-	names := append(append(make([]string, 0, len(preds)+len(types)), preds...), types...)
-	if ns != x.RootNamespace {
+// noteCommittedTxn is what the transaction layer calls when a transaction commits on
+// this alpha (x.SetCommittedTxnNoter). What is remembered about callers is forgotten
+// by name, here and now; and one message tells the subscriptions, here and on the
+// other alphas, what was written, record by record where it can be said. That
+// message also carries the names, so the other alphas forget by them too.
+func noteCommittedTxn(t *x.CommittedTxn) {
+	names := append(append(make([]string, 0, len(t.Preds)+len(t.Types)), t.Preds...), t.Types...)
+	if t.Namespace != x.RootNamespace {
 		// nothing is remembered about callers of the root namespace
-		notePartitionWrites(ns, names, all)
-	} else if !dql {
-		// and its subscriptions hear of a GraphQL mutation from the mutation itself
-		return
+		notePartitionWrites(t.Namespace, names, t.All)
 	}
-	tellPeers(ns, names, all, dql)
+	if f := InvalidationFunc; f != nil {
+		f(invalidationOf(t, names))
+	}
+}
+
+// invalidationOf is the message that tells the subscriptions what a transaction wrote.
+func invalidationOf(t *x.CommittedTxn, names []string) Invalidation {
+	hex := func(uid uint64) string { return "0x" + strconv.FormatUint(uid, 16) }
+	inv := Invalidation{Namespace: t.Namespace, HasNamespace: true, CommitTs: uint64(time.Now().UnixNano()),
+		Predicates: t.Preds, Writes: &CommittedWrites{Names: names, All: t.All}}
+
+	// The types it mentions: those of the records it made, those a GraphQL mutation
+	// said it changed, and, for a write that said neither, the types whose predicates
+	// it wrote (a predicate of a GraphQL type is named Type.field).
+	types := map[string]struct{}{}
+	for _, n := range append(append([]string{}, t.Types...), t.RootTypes...) {
+		if n != "" {
+			types[n] = struct{}{}
+		}
+	}
+	if len(t.RootTypes) == 0 {
+		for _, p := range t.Preds {
+			if dot := strings.IndexByte(p, '.'); dot > 0 {
+				types[p[:dot]] = struct{}{}
+			}
+		}
+	}
+	for n := range types {
+		inv.Types = append(inv.Types, n)
+	}
+	sort.Strings(inv.Types)
+
+	c := &Change{Kind: ChangeUpdate, Complete: t.Unnamed == "", Unnamed: t.Unnamed, Written: t.Preds,
+		NewTypes: t.Types, StartTs: t.StartTs, Subjects: map[string][]string{}, Objects: map[string][]string{}}
+	made := make(map[uint64]struct{}, len(t.New))
+	for _, uid := range t.New {
+		made[uid] = struct{}{}
+		c.New = append(c.New, hex(uid))
+	}
+	sort.Strings(c.New)
+	for uid, preds := range t.Subjects {
+		c.Subjects[hex(uid)] = preds
+	}
+	for uid, preds := range t.Objects {
+		c.Objects[hex(uid)] = preds
+	}
+	allNew := len(t.Roots) > 0
+	for _, r := range t.Roots {
+		c.Roots = append(c.Roots, hex(r))
+		if _, isNew := made[r]; !isNew {
+			allNew = false
+		}
+	}
+	switch {
+	case t.Delete || (t.All && t.Unnamed != ""):
+		c.Kind = ChangeDelete
+	case allNew:
+		c.Kind = ChangeAdd
+	}
+	inv.Change = c
+
+	// The records it wrote, for the subscriptions that hold one of them.
+	seen := map[string]struct{}{}
+	for _, set := range []map[string][]string{c.Subjects, c.Objects} {
+		for uid := range set {
+			seen[uid] = struct{}{}
+		}
+	}
+	for _, uid := range c.New {
+		seen[uid] = struct{}{}
+	}
+	for _, uid := range c.Roots {
+		seen[uid] = struct{}{}
+	}
+	for uid := range seen {
+		inv.UIDs = append(inv.UIDs, uid)
+	}
+	sort.Strings(inv.UIDs)
+	return inv
 }
 
 // NotePeerWrites is what an alpha does with another alpha's message.
@@ -295,5 +321,5 @@ func NotePeerWrites(ns uint64, w *CommittedWrites) {
 }
 
 func init() {
-	x.SetRuleWriteNoter(noteCommittedWrites)
+	x.SetCommittedTxnNoter(noteCommittedTxn)
 }
