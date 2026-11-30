@@ -68,6 +68,11 @@ type Poller struct {
 	globalEpoch    *uint64
 	// bucketScope says where each bucket's subscribers are: see reaches.
 	bucketScope map[uint64]bucketScope
+	// bucketsIn files the buckets by the namespace their subscribers read from, and
+	// bucketsAnywhere holds the ones whose namespace is not known: a change in one
+	// namespace is put to those two sets, not to every bucket of the alpha.
+	bucketsIn       map[uint64]map[uint64]struct{}
+	bucketsAnywhere map[uint64]struct{}
 }
 
 // bucketScope is where the subscribers of a bucket read from: their namespace, if
@@ -157,7 +162,11 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 // OnInvalidate is the broker callback. It routes incoming invalidations to the correct poll buckets.
 func (p *Poller) OnInvalidate(msg *InvalidationMessage) {
 	if msg.Writes != nil {
-		// a note between alphas of what was committed; it names no record to look at
+		// What was committed, by name. A GraphQL mutation also reports itself record by
+		// record (below); a write made in DQL does not, and is woken for here.
+		if msg.Writes.DQL {
+			p.wakeByName(msg)
+		}
 		return
 	}
 	holding, mentioning := p.dependencyReg.AffectedBuckets(msg.UIDs, msg.Types, msg.Predicates)
@@ -361,7 +370,7 @@ func (p *Poller) AddSubscriber(req *schema.Request) (*SubscriberResponse, error)
 		where.page.begin()
 		where.page.end(facts, res.Data.Bytes(), true)
 	}
-	p.bucketScope[bucketID] = where
+	p.setScope(bucketID, where)
 
 	// 2. Set up Reactive Expiry Timer
 	var expiryTimer *time.Timer
@@ -500,7 +509,7 @@ func (p *Poller) poll(req *pollRequest) {
 			subscribers, hasSubs := p.pollRegistry[req.bucketID]
 			if !hasSubs || len(subscribers) == 0 {
 				delete(p.pollRegistry, req.bucketID)
-				delete(p.bucketScope, req.bucketID)
+				p.dropScope(req.bucketID)
 				delete(p.activePollers, req.bucketID)
 				p.Unlock()
 				return
@@ -515,7 +524,7 @@ func (p *Poller) poll(req *pollRequest) {
 		subscribers, hasSubs := p.pollRegistry[req.bucketID]
 		if !hasSubs || len(subscribers) == 0 {
 			delete(p.pollRegistry, req.bucketID)
-			delete(p.bucketScope, req.bucketID)
+			p.dropScope(req.bucketID)
 			delete(p.activePollers, req.bucketID)
 			p.Unlock()
 			return
@@ -552,7 +561,7 @@ func (p *Poller) terminateSubscriptions(bucketID uint64) {
 		p.dependencyReg.Deregister(bucketID, subID)
 	}
 	delete(p.pollRegistry, bucketID)
-	delete(p.bucketScope, bucketID)
+	p.dropScope(bucketID)
 	if ch, ok := p.activePollers[bucketID]; ok {
 		close(ch)
 		delete(p.activePollers, bucketID)
@@ -588,7 +597,7 @@ func (p *Poller) terminateSubscription(bucketID, subscriptionID uint64) {
 
 	if len(subscriptions) == 0 {
 		delete(p.pollRegistry, bucketID)
-		delete(p.bucketScope, bucketID)
+		p.dropScope(bucketID)
 		if ch, ok := p.activePollers[bucketID]; ok {
 			close(ch)
 			delete(p.activePollers, bucketID)
@@ -798,5 +807,82 @@ func (p *Poller) streamCustomHTTPSubscription(
 		if payload != "[DONE]" {
 			dispatchPayload(payload)
 		}
+	}
+}
+
+// setScope files a bucket under where its subscribers read from. The caller holds the lock.
+func (p *Poller) setScope(bucketID uint64, where bucketScope) {
+	if _, known := p.bucketScope[bucketID]; known {
+		p.dropScope(bucketID)
+	}
+	p.bucketScope[bucketID] = where
+	if !where.hasNs {
+		if p.bucketsAnywhere == nil {
+			p.bucketsAnywhere = make(map[uint64]struct{})
+		}
+		p.bucketsAnywhere[bucketID] = struct{}{}
+		return
+	}
+	if p.bucketsIn == nil {
+		p.bucketsIn = make(map[uint64]map[uint64]struct{})
+	}
+	in := p.bucketsIn[where.ns]
+	if in == nil {
+		in = make(map[uint64]struct{})
+		p.bucketsIn[where.ns] = in
+	}
+	in[bucketID] = struct{}{}
+}
+
+// dropScope forgets a bucket. The caller holds the lock.
+func (p *Poller) dropScope(bucketID uint64) {
+	where, known := p.bucketScope[bucketID]
+	if !known {
+		return
+	}
+	delete(p.bucketScope, bucketID)
+	if !where.hasNs {
+		delete(p.bucketsAnywhere, bucketID)
+		return
+	}
+	if in := p.bucketsIn[where.ns]; in != nil {
+		delete(in, bucketID)
+		if len(in) == 0 {
+			delete(p.bucketsIn, where.ns)
+		}
+	}
+}
+
+// wakeByName runs again the subscriptions a write made in DQL can have changed: those of
+// its namespace (and those whose namespace is not known) that read something it wrote,
+// by name. Such a write says what it wrote by predicate and type, not by record, so
+// nothing finer can be concluded; a write that could not be named wakes them all.
+func (p *Poller) wakeByName(msg *InvalidationMessage) {
+	w := msg.Writes
+	_, mentioning := p.dependencyReg.AffectedBuckets(nil, w.Names, w.Names)
+	mentioned := make(map[uint64]struct{}, len(mentioning))
+	for _, b := range mentioning {
+		mentioned[b] = struct{}{}
+	}
+
+	p.RLock()
+	defer p.RUnlock()
+	consider := func(bucketID uint64) {
+		if _, ok := mentioned[bucketID]; ok || w.All || p.bucketScope[bucketID].page.readsAny(w.Names) {
+			counted("dql")
+			p.trigger(bucketID, msg)
+		}
+	}
+	if !msg.HasNamespace {
+		for bucketID := range p.bucketScope {
+			consider(bucketID)
+		}
+		return
+	}
+	for bucketID := range p.bucketsIn[msg.Namespace] {
+		consider(bucketID)
+	}
+	for bucketID := range p.bucketsAnywhere {
+		consider(bucketID)
 	}
 }

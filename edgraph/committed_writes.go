@@ -6,6 +6,7 @@
 package edgraph
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -37,7 +38,9 @@ type txnWrites struct {
 	preds map[string]struct{}
 	types map[string]struct{}
 	all   bool
-	at    time.Time
+	// dql: some of it was written other than by a GraphQL mutation
+	dql bool
+	at  time.Time
 }
 
 var openWrites = struct {
@@ -101,12 +104,13 @@ func (w *txnWrites) tell() {
 	for t := range w.types {
 		types = append(types, t)
 	}
-	x.NoteCommittedWrites(w.ns, preds, types, w.all)
+	x.NoteCommittedWrites(w.ns, preds, types, w.all, w.dql)
 }
 
 // noteMutation records what a mutation wrote. committed says the same request
 // committed it; otherwise it is kept until the transaction commits or is dropped.
-func noteMutation(ns, startTs uint64, gmuList []*dql.Mutation, committed bool) {
+// fromDQL says the mutation did not come from a GraphQL mutation.
+func noteMutation(ns, startTs uint64, gmuList []*dql.Mutation, committed, fromDQL bool) {
 	if !x.CommittedWritesNoted() || len(gmuList) == 0 {
 		return
 	}
@@ -116,6 +120,7 @@ func noteMutation(ns, startTs uint64, gmuList []*dql.Mutation, committed bool) {
 			w = newTxnWrites(ns)
 		}
 		w.add(gmuList)
+		w.dql = w.dql || fromDQL
 		w.tell()
 		return
 	}
@@ -130,6 +135,7 @@ func noteMutation(ns, startTs uint64, gmuList []*dql.Mutation, committed bool) {
 		openWrites.byStart[startTs] = w
 	}
 	w.add(gmuList)
+	w.dql = w.dql || fromDQL
 	if now := time.Now(); now.Sub(openWrites.swept) > time.Minute {
 		openWrites.swept = now
 		for ts, o := range openWrites.byStart {
@@ -157,4 +163,11 @@ func noteTxnEnd(startTs uint64, committed bool) {
 	if committed {
 		w.tell()
 	}
+}
+
+// fromGraphQL reports whether the request is a GraphQL one (a GraphQL mutation, or the
+// GraphQL admin API).
+func fromGraphQL(ctx context.Context) bool {
+	is, _ := ctx.Value(IsGraphql).(bool)
+	return is
 }

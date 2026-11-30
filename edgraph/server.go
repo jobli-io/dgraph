@@ -706,7 +706,7 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 		}
 		if err == nil {
 			// kept until the transaction commits (committed_writes.go)
-			noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, false)
+			noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, false, !fromGraphQL(ctx))
 		}
 
 		return err
@@ -748,7 +748,7 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 
 		return err
 	}
-	noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, true)
+	noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, true, !fromGraphQL(ctx))
 
 	// CommitNow was true, no need to send keys.
 	resp.Txn.Keys = resp.Txn.Keys[:0]

@@ -276,7 +276,33 @@ func (pg *page) decide(c *resolve.Change, types []string, holds func(uid string)
 // buckets today's rule would run, and held those of them that hold a record the
 // mutation returned. The caller holds the lock.
 func (p *Poller) narrow(msg *InvalidationMessage, today, held map[uint64]struct{}) {
-	for bucketID, where := range p.bucketScope {
+	if !msg.HasNamespace {
+		for bucketID, where := range p.bucketScope {
+			p.narrowOne(msg, bucketID, where, today, held)
+		}
+		return
+	}
+	// A change in one namespace is put to the buckets that read from it, to the ones
+	// whose namespace is not known, and to any other that was going to be run for it
+	// anyway (today): not to every bucket of the alpha. With 20,000 subscriptions
+	// over 200 workspaces that was 160 µs for each mutation, under the poller's lock.
+	for bucketID := range p.bucketsIn[msg.Namespace] {
+		p.narrowOne(msg, bucketID, p.bucketScope[bucketID], today, held)
+	}
+	for bucketID := range p.bucketsAnywhere {
+		p.narrowOne(msg, bucketID, p.bucketScope[bucketID], today, held)
+	}
+	for bucketID := range today {
+		where, known := p.bucketScope[bucketID]
+		if known && where.hasNs && where.ns != msg.Namespace {
+			p.narrowOne(msg, bucketID, where, today, held)
+		}
+	}
+}
+
+// narrowOne decides for one bucket. The caller holds the lock.
+func (p *Poller) narrowOne(msg *InvalidationMessage, bucketID uint64, where bucketScope, today, held map[uint64]struct{}) {
+	{
 		_, mentioned := today[bucketID]
 		pg := where.page
 		if msg.HasNamespace && where.hasNs && msg.Namespace != where.ns {
@@ -284,17 +310,17 @@ func (p *Poller) narrow(msg *InvalidationMessage, today, held map[uint64]struct{
 			if mentioned {
 				p.trigger(bucketID, msg)
 			}
-			continue
+			return
 		}
 		if _, holding := held[bucketID]; !holding && scopeRouting.Load() && !p.reaches(bucketID, msg) {
-			continue
+			return
 		}
 		bucket := bucketID
 		holds := func(uid string) bool { return p.dependencyReg.Holds(bucket, uid) }
 		v, why, made, changed := pg.decide(msg.Change, msg.Types, holds)
 		if v == asToday {
 			if !mentioned {
-				continue
+				return
 			}
 			v = wake
 		}
@@ -325,4 +351,30 @@ func (p *Poller) narrow(msg *InvalidationMessage, today, held map[uint64]struct{
 			}()
 		}
 	}
+}
+
+// readsAny reports whether the page is known to read one of names: what its GraphQL
+// names, what the store was asked for, and what its rules read.
+func (pg *page) readsAny(names []string) bool {
+	if pg == nil {
+		return false
+	}
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	for _, n := range names {
+		for _, set := range []map[string]struct{}{pg.reads, pg.reverse, pg.ruleReads, pg.ruleInverse} {
+			if _, ok := set[n]; ok {
+				return true
+			}
+		}
+		if pg.shape != nil {
+			if _, ok := pg.shape.RootReads[n]; ok {
+				return true
+			}
+			if _, ok := pg.shape.NestedReads[n]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -68,8 +68,35 @@ WS = os.environ.get("SPIKE_WS", "dc98a028")
 # identity is kept in the repository.
 SUB = os.environ.get("SPIKE_SUB", "")
 EMAIL = os.environ.get("SPIKE_EMAIL", "")
-# The verification key the dev schema declares in Dgraph.Authorization.
-SECRET, HEADER, AUDIENCE = "mysecret", "X-Auth-Token", "urn://api.jobli.io/graphql"
+# The shared key the deployed dev gateway signs with, while it still signs HS256. It is not
+# kept in the repository: SPIKE_JWT_SECRET, or the file .spike-cache/dev-jwt-secret.
+def _shared_key():
+    key = os.environ.get("SPIKE_JWT_SECRET")
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(here))), ".spike-cache", "dev-jwt-secret")
+    if not key and os.path.exists(path):
+        key = open(path).read().strip()
+    if not key:
+        raise SystemExit("the stacks sign HS256 tokens as the dev gateway does: set SPIKE_JWT_SECRET, or put the key in %s" % path)
+    return key
+
+
+SECRET, HEADER, AUDIENCE = _shared_key(), "X-Auth-Token", "urn://api.jobli.io/graphql"
+
+
+def trusting_the_stack(schema):
+    """graph/.graphql names no key. A stack's schema trusts what signs the stack's tokens:
+    the shared key (the deployed dev gateway, and the stacks' own tokens), unless the
+    stack is verifying against a key set (spike_rs256.py), which sets the line itself."""
+    lines = schema.split("\n")
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("# Dgraph.Authorization"):
+            meta = json.loads(line[line.index("{"):])
+            for field in ("JWKUrl", "JWKUrls", "VerificationKey", "Algo"):
+                meta.pop(field, None)
+            meta.update(VerificationKey=SECRET, Algo="HS256")
+            lines[i] = "# Dgraph.Authorization " + json.dumps(meta, separators=(",", ":"))
+    return "\n".join(lines)
 
 OFF = "partition-namespaces=false"
 ON = "partition-namespaces=true; partition-resolver=jwt; partition-claim=ws; partition-dir-ttl=30s"
@@ -391,6 +418,9 @@ def get_schema(c):
 
 def set_schema(c, schema):
     schema = marked(schema)
+    if ".invalid/" in schema:
+        # the checkout's schema, not yet told whose tokens to trust
+        schema = trusting_the_stack(schema)
     r = c.post("/admin", json.dumps({
         "query": "mutation($s: String!) { updateGQLSchema(input: { set: { schema: $s } }) { gqlSchema { id } } }",
         "variables": {"s": schema}}))

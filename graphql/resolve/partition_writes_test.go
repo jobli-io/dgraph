@@ -85,9 +85,9 @@ func TestCommittedWritesAreToldToPeersTogether(t *testing.T) {
 	t.Cleanup(func() { InvalidationFunc = was })
 
 	before := grantsEpoch(ns)
-	noteCommittedWrites(ns, []string{"Group.hasBinding"}, []string{"Group"}, false)
-	noteCommittedWrites(ns, []string{"Candidate.summary"}, nil, false)
-	noteCommittedWrites(0, []string{"Catalogue.name"}, nil, false) // the root namespace: nothing is remembered there
+	noteCommittedWrites(ns, []string{"Group.hasBinding"}, []string{"Group"}, false, false)
+	noteCommittedWrites(ns, []string{"Candidate.summary"}, nil, false, true)
+	noteCommittedWrites(0, []string{"Catalogue.name"}, nil, false, false) // the root namespace, by GraphQL: nothing to tell
 	require.Equal(t, before+2, grantsEpoch(ns), "noted here at once")
 
 	require.Eventually(t, func() bool {
@@ -102,6 +102,7 @@ func TestCommittedWritesAreToldToPeersTogether(t *testing.T) {
 	require.EqualValues(t, ns, inv.Namespace)
 	require.ElementsMatch(t, []string{"Group.hasBinding", "Group", "Candidate.summary"}, inv.Writes.Names)
 	require.Empty(t, inv.UIDs)
+	require.True(t, inv.Writes.DQL, "one of the two was written in DQL")
 
 	// what a peer does with it
 	const peer = 910003

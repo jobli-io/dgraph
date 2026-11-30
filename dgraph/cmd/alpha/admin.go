@@ -245,6 +245,12 @@ func adminSubscriptionInvalidateHandler(w http.ResponseWriter, r *http.Request) 
 		if msg.HasNamespace {
 			resolve.NotePeerWrites(msg.Namespace, msg.Writes)
 		}
+		if msg.Writes.DQL {
+			// and the subscriptions here hear of a write made in DQL
+			if clusterBroker, ok := broker.(*subscription.NativeClusterBroker); ok {
+				clusterBroker.PublishLocally(&msg)
+			}
+		}
 	} else if clusterBroker, ok := broker.(*subscription.NativeClusterBroker); ok {
 		clusterBroker.PublishLocally(&msg)
 	} else {

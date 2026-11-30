@@ -147,6 +147,10 @@ def main():
         # tokens are signed RS256 and verified against the stand-in gateway's key set
         jwk_url = "http://localhost:%d%s" % (TS.GATEWAY_PORT, RS256.JWKS_PATH)
         schema, fallback = RS256.schema_for(schema, jwk_url), RS256.schema_for(fallback, jwk_url)
+    else:
+        # the checkout names no key: the playground trusts the shared key the deployed dev
+        # gateway still signs with (proof_real.py)
+        schema = P.trusting_the_stack(schema)
     bundle = L.build()
     # the proof cluster's ports: what the copy holds was written for them
     # SPIKE_DEBUG=1: the alpha answers ?debug=true with the DQL a request compiled to

@@ -81,6 +81,10 @@ func GrantsEpoch(ns uint64) uint64 { return grantsEpoch(ns) }
 type CommittedWrites struct {
 	Names []string `json:"names,omitempty"`
 	All   bool     `json:"all,omitempty"`
+	// DQL: some of it was written other than by a GraphQL mutation. A GraphQL mutation
+	// tells subscriptions what it wrote record by record; these writes are told to them
+	// here, by name, and nowhere else.
+	DQL bool `json:"dql,omitempty"`
 }
 
 func notePartitionWrites(ns uint64, names []string, all bool) {
@@ -228,7 +232,7 @@ var peerWrites = struct {
 	armed   bool
 }{pending: make(map[uint64]*CommittedWrites)}
 
-func tellPeers(ns uint64, names []string, all bool) {
+func tellPeers(ns uint64, names []string, all, dql bool) {
 	if InvalidationFunc == nil {
 		return
 	}
@@ -239,6 +243,7 @@ func tellPeers(ns uint64, names []string, all bool) {
 		peerWrites.pending[ns] = p
 	}
 	p.All = p.All || all
+	p.DQL = p.DQL || dql
 	if !p.All {
 		p.Names = append(p.Names, names...)
 	} else {
@@ -269,19 +274,21 @@ func flushPeerWrites() {
 
 // noteCommittedWrites is what the transaction layer calls when a transaction commits
 // on this alpha (x.SetRuleWriteNoter).
-func noteCommittedWrites(ns uint64, preds, types []string, all bool) {
-	if ns == x.RootNamespace {
+func noteCommittedWrites(ns uint64, preds, types []string, all, dql bool) {
+	names := append(append(make([]string, 0, len(preds)+len(types)), preds...), types...)
+	if ns != x.RootNamespace {
 		// nothing is remembered about callers of the root namespace
+		notePartitionWrites(ns, names, all)
+	} else if !dql {
+		// and its subscriptions hear of a GraphQL mutation from the mutation itself
 		return
 	}
-	names := append(append(make([]string, 0, len(preds)+len(types)), preds...), types...)
-	notePartitionWrites(ns, names, all)
-	tellPeers(ns, names, all)
+	tellPeers(ns, names, all, dql)
 }
 
 // NotePeerWrites is what an alpha does with another alpha's message.
 func NotePeerWrites(ns uint64, w *CommittedWrites) {
-	if w == nil || ns == x.RootNamespace {
+	if w == nil || ns == x.RootNamespace || (!w.All && len(w.Names) == 0) {
 		return
 	}
 	notePartitionWrites(ns, w.Names, w.All)

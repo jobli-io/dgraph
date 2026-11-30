@@ -274,19 +274,21 @@ func PartitionHeaderResolver(ctx context.Context) (context.Context, error) {
 
 // ruleWriteNoter is told what a committed transaction wrote in a namespace: the
 // predicates, the types of the records it made (or took a type from), and all when
-// it could not be said record by record (a delete of everything a record has). The
+// it could not be said record by record (a delete of everything a record has). dql
+// says some of it was written other than by a GraphQL mutation, which reports itself
+// to subscriptions record by record and these writes do not. The
 // GraphQL layer sets it, to forget what it remembered about callers that such a write
 // can have changed (graphql/resolve). It is here because the transaction layer
 // (edgraph) cannot import that package.
-var ruleWriteNoter func(ns uint64, preds, types []string, all bool)
+var ruleWriteNoter func(ns uint64, preds, types []string, all, dql bool)
 
 // SetRuleWriteNoter sets the function NoteCommittedWrites calls.
-func SetRuleWriteNoter(f func(ns uint64, preds, types []string, all bool)) { ruleWriteNoter = f }
+func SetRuleWriteNoter(f func(ns uint64, preds, types []string, all, dql bool)) { ruleWriteNoter = f }
 
 // NoteCommittedWrites reports what a committed transaction wrote in ns.
-func NoteCommittedWrites(ns uint64, preds, types []string, all bool) {
+func NoteCommittedWrites(ns uint64, preds, types []string, all, dql bool) {
 	if f := ruleWriteNoter; f != nil && (all || len(preds) > 0 || len(types) > 0) {
-		f(ns, preds, types, all)
+		f(ns, preds, types, all, dql)
 	}
 }
 

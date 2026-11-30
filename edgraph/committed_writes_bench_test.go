@@ -18,7 +18,7 @@ import (
 // What noting a mutation costs, by its size: it is one map insert for each triple, and
 // what is told is the distinct predicates, however many triples there were.
 func BenchmarkNoteMutation(b *testing.B) {
-	x.SetRuleWriteNoter(func(uint64, []string, []string, bool) {})
+	x.SetRuleWriteNoter(func(uint64, []string, []string, bool, bool) {})
 	defer x.SetRuleWriteNoter(nil)
 	for _, n := range []int{10, 1000, 100000} {
 		set := make([]*api.NQuad, n)
@@ -29,7 +29,7 @@ func BenchmarkNoteMutation(b *testing.B) {
 		gmu := []*dql.Mutation{{Set: set}}
 		b.Run(fmt.Sprintf("%d triples", n), func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				noteMutation(7, 0, gmu, true)
+				noteMutation(7, 0, gmu, true, true)
 			}
 		})
 	}

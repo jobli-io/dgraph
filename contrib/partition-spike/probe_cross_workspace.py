@@ -53,7 +53,7 @@ def block(schema, start):
 
 def arms(original):
     out = [("today", original)]
-    now = open(os.environ.get("SPIKE_GRAPHQL") or os.path.join(P.JOBLI, "graph", ".graphql")).read()
+    now = P.trusting_the_stack(open(os.environ.get("SPIKE_GRAPHQL") or os.path.join(P.JOBLI, "graph", ".graphql")).read())
     fixed = original
     for start in ("\ninterface Groupable\n", "\ninterface AttachmentOwner\n"):
         a, _ = block(fixed, start)

@@ -138,6 +138,8 @@ class Stack:
         # SPIKE_SCHEMA: a schema to try in place of the checkout's, for a change that is
         # not yet in graph/.graphql (the lambda and the suite stay the checkout's)
         schema = open(os.environ.get("SPIKE_SCHEMA") or os.path.join(self.src, ".graphql")).read()
+        # the checkout names no key: this stack trusts what signs its tokens (proof_real.py)
+        schema = P.trusting_the_stack(schema)
         self.closed = self.arm == "closed"
         self.identity = self.operator = None
         if self.closed and not REAL:
