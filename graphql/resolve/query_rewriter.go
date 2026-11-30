@@ -89,6 +89,8 @@ type authRewriter struct {
 	// defined by query-time memberTypes filters. When set, any CascadeWrap nodes for implementing
 	// types that are NOT in this list can be dropped entirely during query rewrite.
 	allowedTypesForEdge map[string][]string
+	// limitPages: the deployment's page sizes apply to this query (a caller's own).
+	limitPages bool
 	// parentRelationVar and parentRelationPred are used to limit the root type scan
 	// of nested auth queries to only the actual related nodes, eliminating global type scans.
 	isSelective        bool
@@ -188,6 +190,8 @@ func (qr *queryRewriter) Rewrite(
 		isSelective:         isSelective,
 		allowedTypesForEdge: make(map[string][]string),
 	}
+	// the page sizes of the deployment are for a caller's own query (addPagination)
+	authRw.limitPages = !declaredRead(ctx)
 	if declaredRead(ctx) {
 		// SPIKE: a query the schema declares with @discovery is run as a rule is: the
 		// types' rules are not applied to it (partition_discovery_query.go).
@@ -240,6 +244,7 @@ func (qr *queryRewriter) Rewrite(
 	}
 
 	applyQueryPlanInversion(dgQuery)
+	dgQuery = inlineTypedRecordRules(dgQuery)
 	noteRun(ctx, dgQuery, authRw.varGen)
 	return dgQuery, vars, nil
 }
@@ -1021,7 +1026,7 @@ func addArgumentsToField(dgQuery *dql.GraphQuery,
 	filter, _ := field.ArgValue("filter").(map[string]interface{})
 	_, varQry := addFilter(dgQuery, field.Type(), filter, auth, queryName)
 	addOrder(dgQuery, field)
-	addPagination(dgQuery, field)
+	addPagination(dgQuery, field, auth)
 	return varQry
 }
 
@@ -2649,6 +2654,11 @@ func (authRw *authRewriter) rewriteRuleNode(
 		return qrys, filts
 	}
 
+	if rn.Never {
+		// known to fail for this caller whatever the record
+		return nil, &dql.FilterTree{Func: &dql.Function{Name: "uid", UID: []uint64{0}}}
+	}
+
 	switch {
 	case rn.CascadeWrapPred != "":
 		// CascadeWrap node: uid_in(CascadeWrapPred, uid(authorityVar)).
@@ -3889,7 +3899,7 @@ func addSelectionSetFrom(
 		}
 
 		addOrder(child, f)
-		addPagination(child, f)
+		addPagination(child, f, auth)
 		addCascadeDirective(child, f)
 		oldSelector := auth.selector
 		arrived := arrivingBy(field.Type(), f)
@@ -3963,6 +3973,10 @@ func addSelectionSetFrom(
 		} else if rbac == schema.Negative {
 			// If RBAC rules are evaluated to Negative, we don't write queries for deeper levels.
 			// Hence we don't need to do any further processing for this field.
+			// The field is left out, and so is its filter: the blocks that filter was
+			// written with go too, or they define variables nothing uses and the whole
+			// query is refused ("Some variables are defined but not used").
+			authQueries = authQueries[:len(authQueries)-len(varQry)]
 			restoreAuthState()
 			continue
 		}
@@ -4073,12 +4087,64 @@ func addOrder(q *dql.GraphQuery, field schema.Field) {
 	}
 }
 
-func addPagination(q *dql.GraphQuery, field schema.Field) {
+// pageLimits are the page sizes of a deployment: the one a list is given when a query
+// asks for none, and the largest a query may ask for. Zero is no limit. exempt names the
+// callers they do not apply to, by a claim of the token and its values.
+var pageLimits struct {
+	defaultFirst, maxFirst int64
+	exemptClaim            string
+	exemptValues           map[string]bool
+}
+
+// SetPageLimits sets the page sizes (see pageLimits). They apply to the lists of a
+// query a caller sends: at its top and under its records. They do not apply to a rule's
+// own query, to the query a mutation reads its result with, to a query the schema
+// declares for a caller with no tenant, or to an exempt caller.
+func SetPageLimits(defaultFirst, maxFirst int, exemptClaim string, exemptValues []string) {
+	pageLimits.defaultFirst, pageLimits.maxFirst = int64(defaultFirst), int64(maxFirst)
+	pageLimits.exemptClaim = strings.TrimSpace(exemptClaim)
+	pageLimits.exemptValues = make(map[string]bool)
+	for _, v := range exemptValues {
+		if v = strings.TrimSpace(v); v != "" {
+			pageLimits.exemptValues[v] = true
+		}
+	}
+}
+
+// pagesLimited reports whether the page sizes apply to the query this rewriter is for.
+func (authRw *authRewriter) pagesLimited() bool {
+	if authRw == nil || !authRw.limitPages || authRw.isWritingAuth ||
+		(pageLimits.defaultFirst <= 0 && pageLimits.maxFirst <= 0) {
+		return false
+	}
+	if pageLimits.exemptClaim != "" {
+		if v, ok := authRw.authVariables[pageLimits.exemptClaim].(string); ok && pageLimits.exemptValues[v] {
+			return false
+		}
+	}
+	return true
+}
+
+func addPagination(q *dql.GraphQuery, field schema.Field, authRw *authRewriter) {
 	q.Args = make(map[string]string)
 
+	limited := authRw.pagesLimited() && field.Type() != nil && field.Type().ListType() != nil
 	first := field.ArgValue("first")
 	if first != nil {
-		q.Args["first"] = fmt.Sprintf("%v", first)
+		text := fmt.Sprintf("%v", first)
+		if limited && pageLimits.maxFirst > 0 {
+			// a page from either end (a negative first counts from the last record)
+			if n, err := strconv.ParseInt(text, 10, 64); err == nil {
+				if n > pageLimits.maxFirst {
+					text = strconv.FormatInt(pageLimits.maxFirst, 10)
+				} else if n < -pageLimits.maxFirst {
+					text = strconv.FormatInt(-pageLimits.maxFirst, 10)
+				}
+			}
+		}
+		q.Args["first"] = text
+	} else if limited && pageLimits.defaultFirst > 0 {
+		q.Args["first"] = strconv.FormatInt(pageLimits.defaultFirst, 10)
 	}
 
 	offset := field.ArgValue("offset")

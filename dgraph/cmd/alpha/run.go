@@ -237,6 +237,17 @@ they form a Raft group and provide synchronous replication.
 			"The polling interval for GraphQL subscription.").
 		Flag("lambda-url",
 			"The URL of a lambda server that implements custom GraphQL Javascript resolvers.").
+		Flag("default-first",
+			"The page size a list in a GraphQL query is given when it asks for none (first). "+
+				"0, the default, leaves such a list whole.").
+		Flag("max-first",
+			"The largest page size (first) a list in a GraphQL query may ask for; a larger one "+
+				"is cut to it. 0, the default, sets no limit.").
+		Flag("first-exempt-claim",
+			"With first-exempt-values: a token claim whose listed values name callers "+
+				"default-first and max-first do not apply to (the deployment's own services).").
+		Flag("first-exempt-values",
+			"Comma-separated values of first-exempt-claim.").
 		String())
 
 	flag.String("cdc", worker.CDCDefaults, z.NewSuperFlagHelp(worker.CDCDefaults).
@@ -300,6 +311,10 @@ they form a Raft group and provide synchronous replication.
 		Flag("partition-group-grants", "SPIKE: with partition-fast-path, ask once which records "+
 			"that hold grants (groups, job boards) pass for the caller, and compile cascades "+
 			"that end at them against that list.").
+		Flag("partition-unsafe", "SPIKE: the unsafe partition settings this alpha is meant to run with, "+
+			"comma-separated: header (partition-resolver=header), no-door (jwt resolver without "+
+			"partition-door), no-acl (jwt resolver without ACL). An alpha in one of them that does "+
+			"not name it does not start.").
 		Flag("inline-record-rules", "SPIKE: compile an auth rule that only tests the record's own "+
 			"values as a filter on the query, not as a block over every record of the type. "+
 			"Does not depend on partition namespaces.").
@@ -856,6 +871,8 @@ func run() {
 	x.Config.GraphQL = z.NewSuperFlag(Alpha.Conf.GetString("graphql")).MergeAndCheckDefault(
 		worker.GraphQLDefaults)
 	x.Config.GraphQLDebug = x.Config.GraphQL.GetBool("debug")
+	resolve.SetPageLimits(int(x.Config.GraphQL.GetInt64("default-first")), int(x.Config.GraphQL.GetInt64("max-first")),
+		x.Config.GraphQL.GetString("first-exempt-claim"), strings.Split(x.Config.GraphQL.GetString("first-exempt-values"), ","))
 	if x.Config.GraphQL.GetString("lambda-url") != "" {
 		graphqlLambdaUrl, err := url.Parse(x.Config.GraphQL.GetString("lambda-url"))
 		if err != nil {
@@ -900,8 +917,34 @@ func run() {
 			x.SetPartitionNewPredicates(true)
 			glog.Infof("SPIKE: a predicate first named by a mutation in a partition is defined in the template")
 		}
+		// The settings that leave a tenant's data open are refused unless each is named:
+		// an alpha does not come up with one of them because a flag was left out.
+		//   header   the namespace is whatever a header of the request says
+		//   no-door  with the jwt resolver, any caller with a token enters any tenant,
+		//            and only the schema's rules stand between them and its records
+		//   no-acl   with the jwt resolver and ACL off, a caller's token runs DQL in
+		//            its tenant, where no rule applies
+		unsafe := map[string]bool{}
+		for _, u := range strings.Split(featureFlagsConf.GetString("partition-unsafe"), ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				unsafe[u] = true
+			}
+		}
+		mustName := func(what, why string) {
+			if !unsafe[what] {
+				glog.Fatalf("partition namespaces: %s. If that is meant (a test stack), say so with "+
+					"--feature-flags \"partition-unsafe=%s\" (comma-separated with any others)", why, what)
+			}
+			glog.Warningf("SPIKE: partition namespaces run UNSAFE (%s): %s", what, why)
+		}
 		switch resolver := featureFlagsConf.GetString("partition-resolver"); resolver {
 		case "jwt":
+			if !featureFlagsConf.GetBool("partition-door") {
+				mustName("no-door", "partition-door is off, so any caller with a token enters any tenant")
+			}
+			if keys.AclSecretKey == nil {
+				mustName("no-acl", "ACL is off, so a caller's token can run DQL in its tenant with no rules")
+			}
 			claim := featureFlagsConf.GetString("partition-claim")
 			admin.InstallJWTTenantResolver(claim, featureFlagsConf.GetDuration("partition-dir-ttl"))
 			glog.Infof("SPIKE: partition namespaces are on; the namespace comes from the %q "+
@@ -915,6 +958,7 @@ func run() {
 			// access token, as on any multi-tenant cluster. Needs --acl.
 			glog.Infof("SPIKE: partition namespaces are on; the namespace comes from the ACL access token")
 		case "header":
+			mustName("header", "partition-resolver is header, so a request names its own namespace")
 			x.SetTenantCredentialAttacher(x.AttachPartitionNs)
 			x.SetTenantResolver(x.PartitionHeaderResolver)
 			glog.Warningf("SPIKE: partition namespaces are on; the namespace comes from the "+

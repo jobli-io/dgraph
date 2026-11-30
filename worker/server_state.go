@@ -40,14 +40,14 @@ const (
 		`max-retries=10; max-pending-queries=10000; shared-instance=false; type-filter-uid-limit=10`
 	ZeroLimitsDefaults = `uid-lease=0; refill-interval=30s; disable-admin-http=false;`
 	GraphQLDefaults    = `introspection=true; debug=false; extensions=true; poll-interval=1s; ` +
-		`lambda-url=;`
+		`lambda-url=; default-first=0; max-first=0; first-exempt-claim=; first-exempt-values=;`
 	CacheDefaults        = `size-mb=4096; percentage=40,40,20; remove-on-update=false`
 	FeatureFlagsDefaults = `normalize-compatibility-mode=; enable-detailed-metrics=false; log-slow-query-threshold=0; partition-namespaces=false; ` +
 		`partition-resolver=header; partition-claim=ws; partition-dir-ttl=30s; ` +
 		`partition-fast-path=false; partition-grants-ttl=5s; partition-group-grants=false; ` +
 		`partition-tenant-rules=false; inline-record-rules=false; partition-grants-together=false; ` +
 		`partition-mutation-grants=false; subscription-scope-routing=false; ` +
-		`subscription-change-narrowing=false; partition-door=false; partition-door-ttl=5s; partition-new-predicates=false; partition-service-group=; partition-discovery=; partition-discovery-ttl=5s`
+		`subscription-change-narrowing=false; partition-door=false; partition-door-ttl=5s; partition-new-predicates=false; partition-service-group=; partition-discovery=; partition-discovery-ttl=5s; partition-unsafe=`
 )
 
 // ServerState holds the state of the Dgraph server.

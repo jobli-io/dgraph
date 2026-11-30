@@ -23,6 +23,23 @@ ACL_HEADER = "X-Dgraph-AccessToken"
 TELEMETRY = "reports=false; sentry=false;"
 
 
+def acknowledged(flags, acl_on):
+    """The feature flags with the unsafe partition settings they amount to named, as the
+    alpha asks (partition-unsafe): a test stack runs without the door, without ACL or by
+    the header on purpose, and says so. A deployment's flags are written out by hand."""
+    if "partition-namespaces=true" not in flags or "partition-unsafe=" in flags:
+        return flags
+    named = []
+    if "partition-resolver=jwt" in flags:
+        if "partition-door=true" not in flags:
+            named.append("no-door")
+        if not acl_on:
+            named.append("no-acl")
+    elif "partition-resolver=acl" not in flags:
+        named.append("header")
+    return flags + "; partition-unsafe=" + ",".join(named) if named else flags
+
+
 class Cluster:
     """One Zero and one or more alphas of a single group."""
 
@@ -74,7 +91,7 @@ class Cluster:
         self._spawn("alpha%d" % i, ["alpha", "--my=localhost:%d" % (7080 + o), "-o", str(o),
                                     "--zero=" + self.zero_grpc(), "--telemetry", TELEMETRY,
                                     "--security", self.security,
-                                    "--feature-flags", self.flags, "--cache", "size-mb=512",
+                                    "--feature-flags", acknowledged(self.flags, "--acl" in self.extra), "--cache", "size-mb=512",
                                     "--logtostderr", "-v=2"] + self.extra, self.alpha_dir(i))
 
     def stop_alpha(self, i=0, sig=signal.SIGTERM):
@@ -358,7 +375,7 @@ class DockerCluster(Cluster):
         self._run("alpha0", self.alpha_name(), ["alpha", "--my=%s:7080" % self.alpha_name(),
                                                 "--zero=%s:5080" % self.zero_name(), "--telemetry", TELEMETRY,
                                                 "--security", self.security,
-                                                "--feature-flags", self.flags, "--cache", "size-mb=512",
+                                                "--feature-flags", acknowledged(self.flags, bool(acl) or "--acl" in self.extra), "--cache", "size-mb=512",
                                                 "--logtostderr", "-v=2"] + acl + self.extra,
                   publish="127.0.0.1:%d:8080" % (8080 + self.offset))
 

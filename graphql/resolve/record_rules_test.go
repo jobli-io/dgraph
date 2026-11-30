@@ -149,3 +149,99 @@ func TestInlineRecordRules(t *testing.T) {
 		require.Equal(t, "uid", filter.Func.Name)
 	})
 }
+
+func everyRecord(name, typ string) *dql.GraphQuery {
+	return &dql.GraphQuery{Var: name, Attr: "var", Func: &dql.Function{Name: "type", Args: []dql.Arg{{Value: typ}}}}
+}
+
+// A read through an interface has, for each type that implements it, a block over
+// every record of the type. One that only tests the record becomes a filter.
+func TestInlineTypedRecordRules(t *testing.T) {
+	withInlineRecordRules(t)
+
+	or := func(c ...*dql.FilterTree) *dql.FilterTree { return &dql.FilterTree{Op: "or", Child: c} }
+	root := func(filter *dql.FilterTree) *dql.GraphQuery {
+		return &dql.GraphQuery{Var: "MemberRoot", Attr: "var",
+			Func:   &dql.Function{Name: "uid", Args: []dql.Arg{{Value: "Member_1"}}},
+			Args:   map[string]string{"first": "25"},
+			Filter: filter}
+	}
+	shown := &dql.GraphQuery{Attr: "queryMember", Func: &dql.Function{Name: "uid", Args: []dql.Arg{{Value: "MemberRoot"}}},
+		Children: []*dql.GraphQuery{{Attr: "uid"}}}
+
+	t.Run("the blocks become filters, and a type's variable goes with its last user", func(t *testing.T) {
+		got := inlineTypedRecordRules([]*dql.GraphQuery{
+			shown,
+			root(or(uidOf("Note_Auth3"), uidOf("Job_Auth5"))),
+			everyRecord("Member_1", "Member"),
+			everyRecord("Note_2", "Note"), recordBlock("Note_Auth3", "Note_2", notDeleted()),
+			everyRecord("Job_4", "Job"), walkBlock("Job_Auth5", "Job_4"),
+		})
+		require.Equal(t, `query {
+  queryMember(func: uid(MemberRoot)) {
+    uid
+  }
+  MemberRoot as var(func: uid(Member_1), first: 25) @filter(((type(Note) AND NOT (eq(Recordable.deleted, true))) OR uid(Job_Auth5)))
+  Member_1 as var(func: type(Member))
+  Job_4 as var(func: type(Job))
+  Job_Auth5 as var(func: uid(Job_4)) @cascade {
+    Job.inGroup @filter(uid(0x1)) {
+      uid
+    }
+  }
+}`, dgraph.AsString(got))
+	})
+
+	t.Run("a use under a field is replaced too", func(t *testing.T) {
+		main := &dql.GraphQuery{Attr: "queryMember", Func: &dql.Function{Name: "uid", Args: []dql.Arg{{Value: "MemberRoot"}}},
+			Children: []*dql.GraphQuery{{Attr: "Member.notes", Filter: uidOf("Note_Auth3"), Children: []*dql.GraphQuery{{Attr: "uid"}}}}}
+		got := inlineTypedRecordRules([]*dql.GraphQuery{
+			main, root(nil), everyRecord("Member_1", "Member"),
+			everyRecord("Note_2", "Note"), recordBlock("Note_Auth3", "Note_2", notDeleted()),
+		})
+		require.Len(t, got, 3)
+		require.Contains(t, dgraph.AsString(got),
+			"Member.notes @filter((type(Note) AND NOT (eq(Recordable.deleted, true))))")
+	})
+
+	left := func(name string, blocks ...*dql.GraphQuery) {
+		t.Run(name, func(t *testing.T) {
+			want := dgraph.AsString(blocks)
+			require.Equal(t, want, dgraph.AsString(inlineTypedRecordRules(blocks)))
+		})
+	}
+
+	left("a block whose result another block starts from is left",
+		shown, root(uidOf("Note_Auth3")), everyRecord("Member_1", "Member"),
+		everyRecord("Note_2", "Note"), recordBlock("Note_Auth3", "Note_2", notDeleted()),
+		walkBlock("Other_Auth9", "Note_Auth3"))
+
+	in := &dql.FilterTree{Func: &dql.Function{Name: "uid_in", Args: []dql.Arg{{Value: "Member.note"}, {Value: "uid(Note_Auth3)"}}}}
+	left("a block whose result is used to follow an edge is left",
+		shown, root(or(uidOf("Note_Auth3"), in)), everyRecord("Member_1", "Member"),
+		everyRecord("Note_2", "Note"), recordBlock("Note_Auth3", "Note_2", notDeleted()))
+
+	narrowed := everyRecord("Note_2", "Note")
+	narrowed.Filter = notDeleted()
+	left("a block over part of a type is left",
+		shown, root(uidOf("Note_Auth3")), everyRecord("Member_1", "Member"),
+		narrowed, recordBlock("Note_Auth3", "Note_2", notDeleted()))
+
+	unmanaged := &dql.FilterTree{Op: "not", Child: []*dql.FilterTree{{Func: &dql.Function{
+		Name: "has", Args: []dql.Arg{{Value: "Manageable.managedBy"}}}}}}
+	left("a block that tests has() is left: as a filter it is worked out over every type's records",
+		shown, root(uidOf("Note_Auth3")), everyRecord("Member_1", "Member"),
+		everyRecord("Note_2", "Note"), recordBlock("Note_Auth3", "Note_2", unmanaged))
+
+	left("a block that follows an edge is left",
+		shown, root(uidOf("Job_Auth5")), everyRecord("Member_1", "Member"),
+		everyRecord("Job_4", "Job"), walkBlock("Job_Auth5", "Job_4"))
+
+	t.Run("off, nothing changes", func(t *testing.T) {
+		inlineRecordRulesOn = false
+		defer func() { inlineRecordRulesOn = true }()
+		blocks := []*dql.GraphQuery{shown, root(uidOf("Note_Auth3")), everyRecord("Member_1", "Member"),
+			everyRecord("Note_2", "Note"), recordBlock("Note_Auth3", "Note_2", notDeleted())}
+		require.Len(t, inlineTypedRecordRules(blocks), 5)
+	})
+}

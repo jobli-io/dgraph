@@ -119,6 +119,9 @@ func resolveNameNamespace(ctx context.Context, m schema.Mutation) (*resolve.Reso
 	if err = (&edgraph.Server{}).NameNamespace(ctx, uint64(req.NamespaceId), req.Name); err != nil {
 		return resolve.EmptyResult(m, err), false
 	}
+	// what this alpha's tenant resolver remembers of the namespace was under its old
+	// name: a renamed tenant is not found by that name any more
+	x.ForgetTenant(uint64(req.NamespaceId))
 	return resolve.DataResult(
 		m,
 		map[string]interface{}{m.Name(): map[string]interface{}{

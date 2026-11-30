@@ -106,6 +106,13 @@ type RuleNode struct {
 	//   var(func: type(Company))   with no @cascade filter
 	// and applies grandparent uid_in filters onto that var.
 	CascadeThroughType string
+	// Never is set on a request's own copy of a rule leaf that is known to fail for
+	// this caller whatever the record (SPIKE, see resolve/partition_grants.go: a rule
+	// that tests only the tenant, where the tenant does not pass). The rewriter
+	// compiles it to a filter that matches nothing. The rule itself is kept on the
+	// node: code that compiles a leaf by its shape and does not look at this flag
+	// compiles the rule as written, which gives the same answer more slowly.
+	Never bool
 }
 
 type AuthContainer struct {
@@ -219,6 +226,9 @@ func (node *RuleNode) staticEvaluation(av map[string]interface{}) RuleResult {
 func (node *RuleNode) EvaluateStatic(av map[string]interface{}) RuleResult {
 	if node == nil {
 		return Uncertain
+	}
+	if node.Never {
+		return Negative
 	}
 
 	hasUncertain := false

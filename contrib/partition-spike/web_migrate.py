@@ -17,13 +17,16 @@ proof_real.stage_extract moved the first, for every workspace at once:
   signin   a client that people sign in through (the web app) is not an app of a
            workspace: where it is installed as one, the bindings it holds are removed and
            its plugin record is left uninstalled, in every partition
+  catprefs a person's notification category rows are theirs through the preference they
+           hang off (CategoryPreference.forPreference): rows made before that edge
+           existed are given it, in the root namespace, where they are kept
   anchors  the workspaces and users are removed from the root namespace: nothing there
            names a person any more, so nobody is found there and no rule passes there
   clean    every other migrated record is removed from the root namespace, which is left
            holding the control plane (apps, manifests, accounts and their photos)
 
-The playground must be stopped (web_stack.py up) while this runs, but for `dangling`
-and `signin`, which can also be run on it as it stands (--live).
+The playground must be stopped (web_stack.py up) while this runs, but for `dangling`,
+`signin` and `catprefs`, which can also be run on it as it stands (--live).
 
   python3 web_migrate.py                  # all stages, in order; a stage already done is skipped
   python3 web_migrate.py load anchors     # only these
@@ -447,6 +450,41 @@ def stage_signin(c, live=False):
     keep_state(signin=not failed)
 
 
+def stage_catprefs(c, live=False):
+    """A notification preference lists its category rows (categorySettings); the rows did
+    not point back. The rules that make a row its account's own walk from the row to its
+    preference, so each row is given the edge back. Control-plane records: the root
+    namespace. A row listed by more than one preference is reported and left alone."""
+    start = time.time()
+    if live:
+        c.login_acl(ns=0)
+    d = (c.dql("{ p(func: has(NotificationPreference.categorySettings)) { uid rows: NotificationPreference.categorySettings "
+               "{ uid back: CategoryPreference.forPreference { uid } } } }", None if live else 0).get("data") or {})
+    owner, shared = {}, set()
+    for pref in d.get("p") or []:
+        for row in pref.get("rows") or []:
+            if row["uid"] in owner and owner[row["uid"]][0] != pref["uid"]:
+                shared.add(row["uid"])
+            owner[row["uid"]] = (pref["uid"], bool(row.get("back")))
+    lines = ["<%s> <CategoryPreference.forPreference> <%s> ." % (row, pref)
+             for row, (pref, has) in sorted(owner.items()) if not has and row not in shared]
+    failed = []
+    for i in range(0, len(lines), 1000):
+        raw = "\n".join(lines[i:i + 1000]).encode()
+        if live:
+            r = c.post("/mutate?commitNow=true", b"{ set {\n" + raw + b"\n} }", None, "application/rdf")
+            err = (r.get("errors") or [{}])[0].get("message", "")[:200] if r.get("errors") else None
+        else:
+            err = send(c, 0, raw)
+        if err:
+            failed.append(err)
+    print("catprefs: %d category rows of %d preferences; %d given their edge back, %d had it, %d listed by "
+          "more than one preference and left, in %.0f s%s" % (
+              len(owner), len(d.get("p") or []), len(lines), sum(1 for _, has in owner.values() if has), len(shared),
+              time.time() - start, "; FAILED: %s" % failed[:2] if failed else ""), flush=True)
+    keep_state(catprefs=not failed)
+
+
 def remove(c, uids, label):
     start = time.time()
     chunks = [b"\n".join(b"<0x%s> * * ." % u.encode() for u in uids[i:i + 1000]) for i in range(0, len(uids), 1000)]
@@ -477,16 +515,16 @@ def stage_clean(c):
 
 
 STAGES = [("export", stage_export), ("split", stage_split), ("load", stage_load), ("dangling", stage_dangling),
-          ("signin", stage_signin), ("anchors", stage_anchors), ("clean", stage_clean)]
+          ("signin", stage_signin), ("catprefs", stage_catprefs), ("anchors", stage_anchors), ("clean", stage_clean)]
 
 
 def main():
     live = "--live" in sys.argv
     asked = [a for a in sys.argv[1:] if a != "--live"]
     if live:
-        on = {"dangling": stage_dangling, "signin": stage_signin}
+        on = {"dangling": stage_dangling, "signin": stage_signin, "catprefs": stage_catprefs}
         if len(asked) != 1 or asked[0] not in on:
-            raise SystemExit("--live is for `dangling` or `signin`, one at a time")
+            raise SystemExit("--live is for `dangling`, `signin` or `catprefs`, one at a time")
         return on[asked[0]](Cluster(NAME, 700, flags=P.HEADER_MODE, fresh=False), live=True)
     unknown = [a for a in asked if a not in dict(STAGES)]
     if unknown:

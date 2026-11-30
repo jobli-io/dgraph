@@ -255,3 +255,177 @@ func copyFilter(f *dql.FilterTree) *dql.FilterTree {
 	}
 	return out
 }
+
+// inlineTypedRecordRules is the same rewrite for a block that starts from every
+// record of a type instead of from the records being filtered:
+//
+//	Note_2 as var(func: type(Note))
+//	Note_Auth3 as var(func: uid(Note_2)) @filter(NOT (eq(Recordable.deleted, true))) @cascade {
+//	  dgraph.type
+//	}
+//	... @filter(uid(Note_Auth3) OR ...)
+//
+// which is what a read through an interface compiles to, once for each type that
+// implements it: every record of every such type is read to answer for one page.
+// The block's result is the records of the type that pass its filter, so wherever
+// it is used as a filter it is the same as
+//
+//	... @filter((type(Note) AND NOT (eq(Recordable.deleted, true))) OR ...)
+//
+// It works on a whole compiled query, so it sees every use of a variable. A block
+// is replaced only when all of this is true:
+//
+//   - it starts from a variable defined as var(func: type(T)) and nothing else
+//   - it is a block testsOnlyTheRecord accepts
+//   - every use of its result, anywhere in the query, is a filter uid(V)
+//   - its filter does not test has(): as a filter, has() is worked out over every
+//     record the filter is applied to, which for an interface is every record of
+//     every type (measured: 130 ms each over a workspace's records, against 1 ms for
+//     a comparison of a value), so such a block is cheaper left over its own type
+//
+// A type's own variable is dropped when nothing is left that uses it.
+func inlineTypedRecordRules(queries []*dql.GraphQuery) []*dql.GraphQuery {
+	if !inlineRecordRulesOn || len(queries) < 3 {
+		return queries
+	}
+	// the variables that are every record of one type
+	ofType := make(map[string]string)
+	for _, q := range queries {
+		if t, ok := everyRecordOf(q); ok {
+			ofType[q.Var] = t
+		}
+	}
+	if len(ofType) == 0 {
+		return queries
+	}
+	replaced := make(map[*dql.GraphQuery]bool)
+	for _, b := range queries {
+		if b == nil || b.Func == nil || len(b.Func.Args) != 1 {
+			continue
+		}
+		typ, ok := ofType[b.Func.Args[0].Value]
+		if !ok || !testsOnlyTheRecord(b, b.Func.Args[0].Value) || filterCalls(b.Filter, "has") {
+			continue
+		}
+		asFilter, other := 0, 0
+		for _, q := range queries {
+			if q != b {
+				countUses(q, b.Var, &asFilter, &other)
+			}
+		}
+		if asFilter == 0 || other != 0 {
+			continue
+		}
+		with := &dql.FilterTree{Op: "and", Child: []*dql.FilterTree{
+			{Func: &dql.Function{Name: "type", Args: []dql.Arg{{Value: typ}}}}, b.Filter}}
+		for _, q := range queries {
+			if q != b {
+				replaceVarIn(q, b.Var, with)
+			}
+		}
+		replaced[b] = true
+	}
+	if len(replaced) == 0 {
+		return queries
+	}
+	kept := make([]*dql.GraphQuery, 0, len(queries)-len(replaced))
+	for _, q := range queries {
+		if !replaced[q] {
+			kept = append(kept, q)
+		}
+	}
+	// a type's variable that only the replaced blocks used
+	out := kept[:0:0]
+	for _, q := range kept {
+		if _, ok := everyRecordOf(q); ok {
+			used := false
+			for _, o := range kept {
+				if o != q && blockUsesVar(o, q.Var) {
+					used = true
+					break
+				}
+			}
+			if !used {
+				continue
+			}
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+// everyRecordOf reports whether q is `V as var(func: type(T))` and nothing more.
+func everyRecordOf(q *dql.GraphQuery) (string, bool) {
+	if q == nil || q.Var == "" || q.Attr != "var" || q.Func == nil || q.Func.Name != "type" ||
+		len(q.Func.Args) != 1 || q.Filter != nil || len(q.Children) != 0 || len(q.Args) != 0 ||
+		len(q.Order) != 0 || len(q.Cascade) != 0 || len(q.NeedsVar) != 0 || q.Recurse || q.Normalize ||
+		len(q.GroupbyAttrs) != 0 {
+		return "", false
+	}
+	return q.Func.Args[0].Value, true
+}
+
+// countUses counts, in q and everything under it, the uses of the variable name as
+// a filter `uid(name)` and its uses in any other form.
+func countUses(q *dql.GraphQuery, name string, asFilter, other *int) {
+	if q == nil {
+		return
+	}
+	if funcUsesVar(q.Func, name) {
+		*other++
+	}
+	for _, v := range q.NeedsVar {
+		if v.Name == name {
+			*other++
+		}
+	}
+	countFilterUses(q.Filter, name, asFilter, other)
+	for _, c := range q.Children {
+		countUses(c, name, asFilter, other)
+	}
+}
+
+func countFilterUses(f *dql.FilterTree, name string, asFilter, other *int) {
+	if f == nil {
+		return
+	}
+	if isVarRef(f, name) && len(f.Func.NeedsVar) == 0 {
+		*asFilter++
+		return
+	}
+	if funcUsesVar(f.Func, name) {
+		*other++
+	}
+	for _, c := range f.Child {
+		countFilterUses(c, name, asFilter, other)
+	}
+}
+
+// replaceVarIn replaces every filter uid(name) in q and under it by a copy of with.
+func replaceVarIn(q *dql.GraphQuery, name string, with *dql.FilterTree) {
+	if q == nil {
+		return
+	}
+	if q.Filter != nil && usesVar(q.Filter, name) {
+		q.Filter = replaceVar(q.Filter, name, with)
+	}
+	for _, c := range q.Children {
+		replaceVarIn(c, name, with)
+	}
+}
+
+// filterCalls reports whether f calls the function name anywhere.
+func filterCalls(f *dql.FilterTree, name string) bool {
+	if f == nil {
+		return false
+	}
+	if f.Func != nil && f.Func.Name == name {
+		return true
+	}
+	for _, c := range f.Child {
+		if filterCalls(c, name) {
+			return true
+		}
+	}
+	return false
+}

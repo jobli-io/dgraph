@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/golang/glog"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgraph-io/dgraph/v25/dql"
@@ -94,6 +95,8 @@ type answer struct {
 	unknown bool
 	// all: at least one record of the authority type exists and every one passes.
 	all bool
+	// none: at least one record of the authority type exists and not one passes.
+	none bool
 	// uids are the records that pass, ascending. Nil with tooMany set.
 	uids    []uint64
 	tooMany bool
@@ -135,6 +138,9 @@ var grantsConf struct {
 	// asking holds one lock per caller, so that requests that find the same
 	// answers expired wait for one read instead of each making it.
 	asking map[string]*sync.Mutex
+	// flights holds the questions being read now, so that the same question asked by
+	// requests that arrive together is read once (ask).
+	flights singleflight.Group
 
 	// Counters for the proofs: how often the partition was asked, and how often
 	// a remembered answer was used instead.
@@ -213,7 +219,10 @@ type arrival struct {
 }
 
 type simplifyKey struct {
-	rn   *schema.RuleNode
+	rn *schema.RuleNode
+	// typ is the type the rule is being read for: what is settled for one type (the
+	// tenant's own record) is not settled for another that shared the rule node
+	typ  string
 	pred string
 	from string
 }
@@ -310,7 +319,7 @@ func newCallerGrants(ctx context.Context, claims map[string]interface{}) *caller
 	if err != nil || ns == x.RootNamespace {
 		return nil
 	}
-	caller, err := json.Marshal(claims)
+	caller, err := json.Marshal(callerIdentity(claims))
 	if err != nil {
 		return nil
 	}
@@ -323,6 +332,22 @@ func newCallerGrants(ctx context.Context, claims map[string]interface{}) *caller
 		byText:  make(map[string]answer),
 		rules:   make(map[simplifyKey]*schema.RuleNode),
 	}
+}
+
+// callerIdentity is what of a token's claims says who is asking: every claim but the
+// ones that only say when the token was made, when it lapses and which token it is.
+// Two tokens of the same caller that differ only in those share what is remembered;
+// with them in the key, every refreshed token began with nothing remembered.
+func callerIdentity(claims map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(claims))
+	for k, v := range claims {
+		switch k {
+		case "exp", "iat", "nbf", "jti":
+		default:
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // rules returns the rules that apply to typ for this caller: the selector's,
@@ -354,6 +379,9 @@ func arrivingBy(parent schema.Type, f schema.Field) *arrival {
 
 func (g *callerGrants) simplify(typ schema.Type, rn *schema.RuleNode, arr *arrival) *schema.RuleNode {
 	key := simplifyKey{rn: rn}
+	if typ != nil {
+		key.typ = typ.Name()
+	}
 	if arr != nil {
 		key.pred, key.from = arr.pred, arr.from.Name()
 	}
@@ -467,6 +495,11 @@ func (g *callerGrants) tenantRecordQuestion(typ schema.Type) (string, bool) {
 	out := []*dql.GraphQuery{{Attr: "var", Var: root, Func: &dql.Function{Name: "type", Args: []dql.Arg{{Value: of}}}}}
 	out = append(out, blocks...)
 	out = append(out, allOf(of), held, passed)
+	// as a query's blocks are before they run: each rooted on the narrowest thing it is
+	// filtered by. Without this the branches through the records that hold grants are
+	// scans of every such record, and the question cost three times the read it stands for.
+	out = rootQueryOptimization(out, typ)
+	applyQueryPlanInversion(out)
 	return dgraph.AsString(out), true
 }
 
@@ -551,6 +584,15 @@ func (g *callerGrants) strip(typ schema.Type, rn *schema.RuleNode, arr *arrival)
 	case isRuleLeaf(rn):
 		if g.tenantRuleHolds(typ, rn) {
 			return nil, true
+		}
+		if g.tenantRuleNever(typ, rn) {
+			// The rule tests only the tenant, and the tenant does not pass it: it fails
+			// for every record, as it holds for every record where the tenant passes.
+			// Left as written it is the same walk of every record that carries it, in
+			// every query, to find none.
+			cp := *rn
+			cp.Never = true
+			return &cp, false
 		}
 		return rn, false
 	default:
@@ -791,6 +833,17 @@ func (g *callerGrants) tenantRuleHolds(cur schema.Type, rule *schema.RuleNode) b
 	return !a.unknown && a.all
 }
 
+// tenantRuleNever reports whether rule is one the schema declares to test only the
+// tenant the record is in (@access), and the tenant does not pass it. It reads the
+// answer tenantRuleHolds asked for.
+func (g *callerGrants) tenantRuleNever(cur schema.Type, rule *schema.RuleNode) bool {
+	if !grantsConf.tenantRules || cur == nil || !cur.TenantLevel(rule) {
+		return false
+	}
+	a := g.answerFor(cur, rule, true)
+	return !a.unknown && !a.pending && a.none
+}
+
 // undeclared remembers the rules already looked at by noteUndeclared.
 var undeclared sync.Map
 
@@ -1023,13 +1076,22 @@ func (g *callerGrants) ask(build func() (string, bool)) answer {
 		}
 	}
 
-	grantsConf.asked.Add(1)
-	a, err := runAuthorityQuery(g.ns, query)
+	// Requests that arrive together and find the same answer lapsed wait for one read
+	// of it. The count the answer is kept under is part of the name: a request that
+	// began after a write does not take the answer of a read that began before it.
+	flight := fmt.Sprintf("%d\x00%d\x00%s", g.ns, g.epoch, query)
+	began := time.Now()
+	v, err, shared := grantsConf.flights.Do(flight, func() (interface{}, error) {
+		grantsConf.asked.Add(1)
+		return runAuthorityQuery(g.ns, query)
+	})
 	if err != nil {
 		glog.Warningf("partition grants: could not ask namespace %d, keeping the rule: %v", g.ns, err)
 		return answer{unknown: true}
 	}
-	glog.V(2).Infof("partition grants: asked namespace %d, all pass %v, %d pass", g.ns, a.all, len(a.uids))
+	a := v.(answer)
+	glog.V(2).Infof("partition grants: asked namespace %d in %s (%d bytes of question, shared %v): all pass %v, none pass %v, %d pass",
+		g.ns, time.Since(began).Round(time.Millisecond), len(query), shared, a.all, a.none, len(a.uids))
 	g.byText[query] = a
 	if grantsConf.ttl > 0 {
 		a.until, a.epoch = now.Add(grantsConf.ttl), g.epoch
@@ -1060,8 +1122,15 @@ func runAuthorityQuery(ns uint64, query string) (answer, error) {
 
 // readPartition runs query on the engine's own authority, in the partition the
 // request runs in, and returns the rows of each block by its name.
+// partitionReadTimeout bounds one of the engine's own reads of a partition (a question
+// about a caller, a look for where a caller is). Without it a slow read held the
+// request, and the requests waiting on its answer, for as long as it took.
+const partitionReadTimeout = 20 * time.Second
+
 func readPartition(ns uint64, query string) (map[string][]row, error) {
-	qctx := x.AttachTrustedTenant(context.Background(), ns)
+	ctx, cancel := context.WithTimeout(context.Background(), partitionReadTimeout)
+	defer cancel()
+	qctx := x.AttachTrustedTenant(ctx, ns)
 	resp, err := (&edgraph.Server{}).QueryNoAuth(qctx, &api.Request{Query: query, ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -1103,7 +1172,7 @@ func answerOf(all, held, passed []row, isCounted bool) (answer, error) {
 	if isCounted {
 		pass = counted(passed)
 	}
-	a := answer{all: total > 0 && pass == total}
+	a := answer{all: total > 0 && pass == total, none: total > 0 && pass == 0}
 	if len(uids) > maxHeld {
 		a.tooMany = true
 		return a, nil

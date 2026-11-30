@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -495,7 +496,9 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		// read before asking: a write that lands while the question is out makes the
 		// answer one of an older count, and it is asked again
 		doorAsked, doorEpoch = true, resolve.GrantsEpoch(ns)
-		answer, err, _ := door.asking.Do(token, func() (interface{}, error) {
+		// The count is part of the name the question is shared under: a request that
+		// read a newer count does not take the answer of a question put before it.
+		answer, err, _ := door.asking.Do(token+"\x00"+strconv.FormatUint(doorEpoch, 10), func() (interface{}, error) {
 			return holdsAnything(ns, meta.GetHeader(), token, tenantPrincipal(claims))
 		})
 		in, _ := answer.(bool)

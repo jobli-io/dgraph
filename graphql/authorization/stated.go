@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -63,6 +64,27 @@ func statedKey(token string) [sha256.Size]byte { return sha256.Sum256([]byte(tok
 // calls it, after it has verified the caller.
 func AcceptStatedToken(token string, until time.Time) {
 	stated.Store(statedKey(token), until)
+	sweepStated(time.Now())
+}
+
+// statedSwept is when the lapsed entries were last removed (unix nanoseconds). A token
+// that is stated once and never read again would otherwise stay for the life of the
+// process: each request of a service acting as the system states a new one.
+var statedSwept atomic.Int64
+
+const statedSweepEvery = time.Minute
+
+func sweepStated(now time.Time) {
+	last := statedSwept.Load()
+	if now.UnixNano()-last < int64(statedSweepEvery) || !statedSwept.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	stated.Range(func(k, v any) bool {
+		if now.After(v.(time.Time)) {
+			stated.Delete(k)
+		}
+		return true
+	})
 }
 
 func statedAccepted(token string) bool {

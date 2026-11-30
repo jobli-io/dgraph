@@ -6,6 +6,7 @@
 package resolve
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -161,4 +162,106 @@ func TestAFieldOfAnInterfaceKeepsItsRulesWhateverItsSiblingsAsk(t *testing.T) {
 	counted := rewrittenFor(t, sch, `query { queryShelf { itemsAggregate { count titleMin } } }`, claims, nil)
 	secretRuled(counted, "itemsAggregate")
 	require.Equal(t, 1, strings.Count(counted, "@filter(eq(Secret.owner, \"u1\"))"), counted)
+}
+
+const failingTenantRuleSchema = `
+type Workspace @tenant {
+	name: String! @id
+	members: [Member] @hasInverse(field: inWorkspace)
+}
+type Member { id: ID! userId: String! @search(by: [hash]) inWorkspace: Workspace! }
+type Note @access(scope: TENANT) @auth(query: { rule: """query ($ws: String!) {
+	queryNote { inWorkspace(filter: {name: {eq: $ws}}) { __typename } } }""" }) {
+	id: ID!
+	text: String
+	inWorkspace: Workspace!
+}
+`
+
+// A rule that tests only the tenant has one answer for every record of the partition.
+// Where the tenant passes it the rule is left out; where the tenant does not, it
+// matches nothing, and is not walked over every record to find that out.
+func TestATenantRuleThatFailsMatchesNothing(t *testing.T) {
+	sch := test.LoadSchemaFromString(t, failingTenantRuleSchema)
+	claims := map[string]interface{}{"ws": "acme"}
+	note := typeOfQuery(t, sch, "queryNote")
+	rule := queryAuthSelector(note)
+	require.NotNil(t, rule)
+
+	was := grantsConf.tenantRules
+	grantsConf.tenantRules = true
+	defer func() { grantsConf.tenantRules = was }()
+
+	leaves := map[*schema.RuleNode]bool{}
+	var collect func(rn *schema.RuleNode)
+	collect = func(rn *schema.RuleNode) {
+		if rn == nil {
+			return
+		}
+		if isRuleLeaf(rn) {
+			leaves[rn] = true
+		}
+		for _, c := range append(append([]*schema.RuleNode{}, rn.And...), rn.Or...) {
+			collect(c)
+		}
+	}
+	collect(rule)
+	require.NotEmpty(t, leaves)
+
+	with := func(a answer) string {
+		g := &callerGrants{ns: 7, claims: claims, caller: "c",
+			answers: make(map[*schema.RuleNode]answer), byText: make(map[string]answer),
+			rules: make(map[simplifyKey]*schema.RuleNode)}
+		for l := range leaves {
+			g.answers[l] = a
+		}
+		return rewrittenFor(t, sch, `query { queryNote { text } }`, claims, g)
+	}
+
+	passes := with(answer{all: true})
+	require.NotContains(t, passes, "@filter", "the tenant passes: nothing to test\n%s", passes)
+
+	fails := with(answer{none: true})
+	// nothing is asked of the partition at all: the query is the empty one
+	require.Contains(t, fails, "queryNote()", "the tenant does not pass: no record does\n%s", fails)
+	require.NotContains(t, fails, "Note.inWorkspace", "and the rule is not walked\n%s", fails)
+	require.NotContains(t, fails, "type(Note)", fails)
+
+	unknown := with(answer{unknown: true})
+	require.Contains(t, unknown, "Note.inWorkspace", "not known: the rule runs as written\n%s", unknown)
+}
+
+const closedChildSchema = `
+type Shelf {
+	id: ID!
+	name: String
+	quotas: [Quota] @hasInverse(field: onShelf)
+}
+type Holder { id: ID! userId: String! @search(by: [hash]) quotas: [Quota] }
+type Quota @auth(query: { rule: "{$role: {eq: \"admin\"}}" }) {
+	id: ID!
+	active: Boolean @search
+	onShelf: Shelf
+	forHolder: Holder @search @hasInverse(field: quotas)
+}
+`
+
+// A field whose type is closed to the caller is left out of the query. Its filter
+// goes with it: the blocks written for a filter through an edge defined variables
+// that nothing used, and the engine refused the whole query for it.
+func TestAFieldLeftOutTakesItsFiltersBlocksWithIt(t *testing.T) {
+	sch := test.LoadSchemaFromString(t, closedChildSchema)
+	q := `query { queryShelf { name quotas(filter: { active: true, forHolder: { userId: { eq: "u1" } } }) { id } } }`
+
+	out := rewrittenFor(t, sch, q, map[string]interface{}{"role": "member"}, nil)
+	require.NotContains(t, out, "Shelf.quotas", "the field is left out\n%s", out)
+	defined := regexp.MustCompile(`(\w+) as `).FindAllStringSubmatch(out, -1)
+	for _, d := range defined {
+		require.Greater(t, strings.Count(out, d[1]), 1, "%s is defined and not used\n%s", d[1], out)
+	}
+	require.NotContains(t, out, "Holder", "nothing of the filter is left\n%s", out)
+
+	in := rewrittenFor(t, sch, q, map[string]interface{}{"role": "admin"}, nil)
+	require.Contains(t, in, "Shelf.quotas", "the field is there for a caller the type is open to\n%s", in)
+	require.Contains(t, in, "Holder.userId", in)
 }
