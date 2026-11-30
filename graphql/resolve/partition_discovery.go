@@ -53,6 +53,9 @@ var discoveryConf struct {
 
 	mu    sync.RWMutex
 	found map[string]foundPlaces
+	// preds are the predicates the answers in found were read from: a write to one of
+	// them is what makes them out of date (forgetPlacesAfter).
+	preds map[string]struct{}
 	// one look across the partitions at a time for each caller
 	looking singleflight.Group
 	// looks counts the times the partitions were asked where a caller is, probes the
@@ -90,40 +93,30 @@ func PartitionDiscoveryStats() (looks, probes uint64) {
 	return discoveryConf.looks.Load(), discoveryConf.probes.Load()
 }
 
-// forgetPlacesAfter drops what is kept about where callers are found, when a mutation
-// may have changed it: one that wrote a field a caller is found by, such as a new
-// user's ID or email. A caller added to a tenant is then found there by its next
-// request, not after the ttl. Where the mutation could not say what it wrote, any
-// add or update counts.
-//
-// A write that does not come through a GraphQL mutation (hand-written DQL) is not
-// seen here: what it changes is found after the ttl.
-func forgetPlacesAfter(sch schema.Schema, m schema.Mutation, change *Change) {
-	if discoveryConf.ttl <= 0 || sch == nil {
-		return
-	}
-	fields := sch.DiscoveryFields()
-	if len(fields) == 0 {
-		return
-	}
-	wrote := false
-	if change != nil && change.Complete {
-		for _, f := range fields {
-			for _, p := range change.Written {
-				wrote = wrote || p == f.Predicate
-			}
-		}
-	} else {
-		wrote = m.MutationType() == schema.AddMutation || m.MutationType() == schema.UpdateMutation
-	}
-	if !wrote {
+// forgetPlacesAfter drops the remembered answers of where callers are found when a
+// committed transaction wrote a predicate those answers were read from (a person
+// added to a tenant, or a user's ID or email changed), or something that cannot be
+// named. A caller added to a tenant is then found there by its next request, not
+// after the ttl, whether the write was a GraphQL mutation or DQL.
+func forgetPlacesAfter(preds []string, all bool) {
+	if discoveryConf.ttl <= 0 {
 		return
 	}
 	discoveryConf.mu.Lock()
-	if len(discoveryConf.found) > 0 {
+	defer discoveryConf.mu.Unlock()
+	if len(discoveryConf.found) == 0 {
+		return
+	}
+	wrote := all
+	for _, p := range preds {
+		if _, ok := discoveryConf.preds[p]; ok {
+			wrote = true
+			break
+		}
+	}
+	if wrote {
 		discoveryConf.found = make(map[string]foundPlaces)
 	}
-	discoveryConf.mu.Unlock()
 }
 
 // discovering reports whether q is a read of a tenant's stored records by a request
@@ -223,6 +216,12 @@ func discoveryPlaces(ctx context.Context, sch schema.Schema, claims map[string]i
 				discoveryConf.found = make(map[string]foundPlaces)
 			}
 			discoveryConf.found[key] = foundPlaces{places: places, until: time.Now().Add(discoveryConf.ttl)}
+			if discoveryConf.preds == nil {
+				discoveryConf.preds = make(map[string]struct{})
+			}
+			for _, f := range sch.DiscoveryFields() {
+				discoveryConf.preds[f.Predicate] = struct{}{}
+			}
 			discoveryConf.mu.Unlock()
 		}
 		return places, nil

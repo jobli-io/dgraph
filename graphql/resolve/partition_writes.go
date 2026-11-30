@@ -231,6 +231,7 @@ func noteCommittedTxn(t *x.CommittedTxn) {
 		// nothing is remembered about callers of the root namespace
 		notePartitionWrites(t.Namespace, names, t.All)
 	}
+	forgetPlacesAfter(t.Preds, t.All)
 	if f := InvalidationFunc; f != nil {
 		f(invalidationOf(t, names))
 	}

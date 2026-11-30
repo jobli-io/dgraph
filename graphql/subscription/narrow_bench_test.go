@@ -142,45 +142,6 @@ func TestACommitLayerMessageIsNarrowed(t *testing.T) {
 	}
 }
 
-// The comparison of the two accounts of one transaction: the same, or the commit
-// layer runs more, or it misses one the GraphQL layer ran.
-func TestTheTwoAccountsAreCompared(t *testing.T) {
-	p := &Poller{bucketScope: make(map[uint64]bucketScope), dependencyReg: NewDependencyRegistry(),
-		activePollers: make(map[uint64]chan *TriggerPayload)}
-	for id := uint64(1); id <= 2; id++ {
-		key := subKey{bucketID: id, subID: 1}
-		p.dependencyReg.subTypes[key] = map[string]struct{}{}
-		p.dependencyReg.subUIDs[key] = map[string]struct{}{}
-		p.dependencyReg.subPredicates[key] = map[string]struct{}{}
-		p.setScope(id, bucketScope{ns: 7, hasNs: true})
-		p.activePollers[id] = make(chan *TriggerPayload, 4)
-	}
-	p.dependencyReg.Mention(1, 1, set("Note"))
-	p.dependencyReg.Mention(2, 1, set("Job"))
-	account := func(ts uint64, shadow bool, types ...string) *InvalidationMessage {
-		return &InvalidationMessage{Namespace: 7, HasNamespace: true, Types: types, Shadow: shadow,
-			Change: &resolve.Change{StartTs: ts}}
-	}
-	same, more, missed := ComparedSame.Load(), ComparedMore.Load(), ComparedMissed.Load()
-
-	p.compare(account(1, true, "Note"))
-	p.compare(account(1, false, "Note"))
-	p.compare(account(2, false, "Note", "Job"))
-	p.compare(account(2, true, "Note"))
-	p.compare(account(3, true, "Note", "Job"))
-	p.compare(account(3, false, "Job"))
-
-	if ComparedSame.Load()-same != 1 || ComparedMore.Load()-more != 1 || ComparedMissed.Load()-missed != 1 {
-		t.Fatalf("same %d, more %d, missed %d; want 1 each",
-			ComparedSame.Load()-same, ComparedMore.Load()-more, ComparedMissed.Load()-missed)
-	}
-	for _, ch := range p.activePollers {
-		if len(ch) != 0 {
-			t.Fatal("comparing ran a subscription")
-		}
-	}
-}
-
 // A page the store has to work out the rules of is left alone when nothing it reads was
 // written, and run when something it reads was, or a record of a type it shows was made.
 func TestAPageThatCannotBeNarrowedIsLeftAloneWhenNothingItReadsWasWritten(t *testing.T) {

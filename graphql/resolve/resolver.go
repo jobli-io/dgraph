@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -138,9 +137,6 @@ type Resolved struct {
 	Field      schema.Field
 	Err        error
 	Extensions *schema.Extensions
-	// Change is what a committed mutation wrote (SPIKE, see change_facts.go). Nil for
-	// a query, a delete, and when nobody asked.
-	Change *Change
 }
 
 // CompletionFunc is an adapter that allows us to compose completions and build a
@@ -644,8 +640,6 @@ func (r *RequestResolver) Resolve(ctx context.Context, gqlReq *schema.Request) (
 			}
 			addResult(resp, res)
 			if allSuccessful && res != nil && len(res.Data) > 0 {
-				triggerMutationInvalidation(mctx, m, res.Data, res.Change)
-				forgetPlacesAfter(r.schema, m, res.Change)
 			}
 		}
 	case op.IsSubscription():
@@ -857,46 +851,6 @@ type Invalidation struct {
 	// Writes is what was committed, by name: for the other alphas to forget what they
 	// remember about callers by (partition_writes.go).
 	Writes *CommittedWrites
-	// Shadow: the GraphQL layer's own account of a mutation, kept only to be compared
-	// with the commit layer's (SubscriptionCompare); nothing is run for it.
-	Shadow bool
-}
-
-// SubscriptionCompare turns on the comparison of the GraphQL layer's account of each
-// mutation with the commit layer's (DGRAPH_SUBSCRIPTION_COMPARE=1). For trying the
-// commit layer's path; off, the GraphQL layer publishes nothing.
-var SubscriptionCompare = os.Getenv("DGRAPH_SUBSCRIPTION_COMPARE") == "1"
-
-// invalidationScope returns the claims that say which scope a record of the type m
-// changed is in, with the caller's value of each. Nil if the type carries no rule,
-// can be a type that carries none, or the caller holds none of the claims.
-func invalidationScope(ctx context.Context, m schema.Mutation) map[string]string {
-	typ := m.MutatedType()
-	if typ == nil {
-		return nil
-	}
-	scopes, unscoped := typ.ReferenceScopes()
-	if len(scopes) == 0 || len(unscoped) > 0 {
-		return nil
-	}
-	claims, err := m.GetAuthMeta().ExtractCustomClaims(ctx)
-	if err != nil || claims == nil {
-		return nil
-	}
-	var out map[string]string
-	for _, s := range scopes {
-		v, ok := claims.AuthVariables[s.Claim].(string)
-		if !ok || v == "" {
-			// The caller could change a record of the type without holding this
-			// claim, so nothing can be said about whose record it was.
-			return nil
-		}
-		if out == nil {
-			out = make(map[string]string)
-		}
-		out[s.Claim] = v
-	}
-	return out
 }
 
 var hexRegex = regexp.MustCompile(`^0x[0-9a-fA-F]+$`)
@@ -935,44 +889,4 @@ func extractUIDs(data []byte) []string {
 		res = append(res, u)
 	}
 	return res
-}
-
-func triggerMutationInvalidation(ctx context.Context, m schema.Mutation, data []byte, change *Change) {
-	// The commit layer tells the subscriptions of every write (partition_writes.go).
-	// This account is only kept to be compared with it.
-	if InvalidationFunc == nil || !SubscriptionCompare || change == nil {
-		return
-	}
-
-	uids := extractUIDs(data)
-	types := []string{}
-	if m.MutatedType() != nil {
-		if name := m.MutatedType().Name(); name != "" {
-			types = append(types, name)
-		}
-		if dgraphName := m.MutatedType().DgraphName(); dgraphName != "" {
-			types = append(types, dgraphName)
-		}
-	}
-
-	predicates := []string{}
-	var extractPredicates func(fields []schema.Field)
-	extractPredicates = func(fields []schema.Field) {
-		for _, f := range fields {
-			if pred := f.DgraphPredicate(); pred != "" {
-				predicates = append(predicates, pred)
-			}
-			extractPredicates(f.SelectionSet())
-		}
-	}
-	extractPredicates(m.SelectionSet())
-
-	commitTs := uint64(time.Now().UnixNano())
-
-	inv := Invalidation{UIDs: uids, Types: types, Predicates: predicates, CommitTs: commitTs,
-		Scope: invalidationScope(ctx, m), Change: change, Shadow: true}
-	if ns, err := x.ExtractNamespace(ctx); err == nil {
-		inv.Namespace, inv.HasNamespace = ns, true
-	}
-	InvalidationFunc(inv)
 }

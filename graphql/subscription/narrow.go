@@ -43,10 +43,9 @@ import (
 
 var changeNarrowing atomic.Bool
 
-// EnableChangeNarrowing turns narrowing on, and makes mutations say what they wrote.
+// EnableChangeNarrowing turns narrowing on.
 func EnableChangeNarrowing() {
 	changeNarrowing.Store(true)
-	resolve.EnableChangeFacts()
 }
 
 // page is what a bucket's query is known to read.

@@ -29,13 +29,13 @@ import (
 	"os"
 	"testing"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/dgraph-io/dgraph/v25/dql"
 	"github.com/dgraph-io/dgraph/v25/graphql/authorization"
 	"github.com/dgraph-io/dgraph/v25/graphql/dgraph"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
 	"github.com/dgraph-io/dgraph/v25/graphql/test"
 	"github.com/dgraph-io/dgraph/v25/testutil"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 )
 

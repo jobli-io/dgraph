@@ -334,32 +334,3 @@ func (dr *DependencyRegistry) GetAffectedBuckets(mutatedUIDs, mutatedTypes, muta
 	}
 	return res
 }
-
-// MentionsOf returns the names in uids, types and preds that a subscriber of the bucket
-// is filed under: why a change mentions it. For the comparison (compare.go).
-func (dr *DependencyRegistry) MentionsOf(bucketID uint64, uids, types, preds []string) []string {
-	dr.RLock()
-	defer dr.RUnlock()
-	var out []string
-	for key := range dr.subTypes {
-		if key.bucketID != bucketID {
-			continue
-		}
-		for _, u := range uids {
-			if _, ok := dr.subUIDs[key][u]; ok {
-				out = append(out, "uid "+u)
-			}
-		}
-		for _, t := range types {
-			if _, ok := dr.subTypes[key][t]; ok {
-				out = append(out, "type "+t)
-			}
-		}
-		for _, p := range preds {
-			if _, ok := dr.subPredicates[key][p]; ok {
-				out = append(out, "pred "+p)
-			}
-		}
-	}
-	return out
-}

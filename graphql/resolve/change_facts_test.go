@@ -8,91 +8,12 @@ package resolve
 import (
 	"testing"
 
-	dgoapi "github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dgraph-io/dgraph/v25/dql"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
 	"github.com/dgraph-io/dgraph/v25/graphql/test"
 )
-
-func TestChangeReadFromTheMutationSent(t *testing.T) {
-	t.Run("an add: the record made, and what it wrote on records already there", func(t *testing.T) {
-		r := newReader()
-		r.read([]*dgoapi.Mutation{{SetJson: []byte(`{
-			"uid": "_:Note_1", "dgraph.type": ["Note", "Recordable"], "Note.text": "hello",
-			"Note.about": [{"uid": "0x10", "Owner.notes": [{"uid": "_:Note_1"}]}],
-			"Note.kind": {"uid": "0x20"},
-			"Note.audit": {"dgraph.type": ["Audit"], "Audit.at": "now"}
-		}`)}}, map[string]string{"Note_1": "0x99", "dg.1": "0x9a"})
-		c := r.close(true, []string{"0x99"}, nil)
-		require.True(t, c.Complete)
-		require.Equal(t, ChangeAdd, c.Kind)
-		require.Equal(t, []string{"0x99", "0x9a"}, c.New)
-		require.Equal(t, []string{"Audit", "Note", "Recordable"}, c.NewTypes)
-		// the candidate had its inverse edge written; the kind had nothing written on it
-		require.Equal(t, map[string][]string{"0x10": {"Owner.notes"}}, c.Subjects)
-		require.Equal(t, map[string][]string{"0x10": {"Note.about"}, "0x20": {"Note.kind"}}, c.Objects)
-		require.Contains(t, c.Written, "Note.text")
-		require.Contains(t, c.Written, "Audit.at")
-		require.Contains(t, c.Written, "dgraph.type")
-	})
-
-	t.Run("an update: the records its filter matched are its subjects", func(t *testing.T) {
-		r := newReader()
-		r.read([]*dgoapi.Mutation{{
-			SetJson:    []byte(`{"uid": "uid(x)", "Note.text": "edited"}`),
-			DeleteJson: []byte(`{"uid": "uid(x)", "Note.kind": {"uid": "0x20"}}`),
-		}}, nil)
-		c := r.close(false, []string{"0x1", "0x2"}, map[string]interface{}{})
-		require.True(t, c.Complete)
-		require.Equal(t, ChangeUpdate, c.Kind)
-		require.Equal(t, map[string][]string{"0x1": {"Note.kind", "Note.text"}, "0x2": {"Note.kind", "Note.text"}}, c.Subjects)
-		require.Equal(t, map[string][]string{"0x20": {"Note.kind"}}, c.Objects)
-	})
-
-	t.Run("an add that found its record there is an update", func(t *testing.T) {
-		r := newReader()
-		r.read([]*dgoapi.Mutation{{SetJson: []byte(`{"uid": "uid(Tag_1)", "Tag.name": "x"}`)}}, nil)
-		c := r.close(true, []string{"0x5"}, map[string]interface{}{"Tag_1": []interface{}{map[string]interface{}{"uid": "0x5"}}})
-		require.True(t, c.Complete)
-		require.Equal(t, ChangeUpdate, c.Kind)
-		require.Equal(t, map[string][]string{"0x5": {"Tag.name"}}, c.Subjects)
-	})
-
-	t.Run("a record it cannot name leaves the change incomplete", func(t *testing.T) {
-		r := newReader()
-		r.read([]*dgoapi.Mutation{{DeleteJson: []byte(`{"uid": "uid(Old_3)", "Owner.notes": {"uid": "uid(x)"}}`)}}, nil)
-		c := r.close(false, []string{"0x1"}, map[string]interface{}{})
-		require.False(t, c.Complete)
-		require.Equal(t, "uid(Old_3)", c.Unnamed)
-	})
-
-	t.Run("a whole record deleted, or a mutation not in JSON, leaves it incomplete", func(t *testing.T) {
-		r := newReader()
-		r.read([]*dgoapi.Mutation{{DeleteJson: []byte(`[{"uid": "0x7"}]`)}}, nil)
-		require.False(t, r.close(false, nil, nil).Complete)
-
-		r = newReader()
-		r.read([]*dgoapi.Mutation{{SetNquads: []byte(`<0x1> <Note.text> "x" .`)}}, nil)
-		require.False(t, r.close(false, nil, nil).Complete)
-	})
-
-	t.Run("a point is a value, not a record", func(t *testing.T) {
-		r := newReader()
-		r.read([]*dgoapi.Mutation{{SetJson: []byte(`{"uid": "0x1", "Person.home": {"type": "Point", "coordinates": [1, 2]}}`)}}, nil)
-		c := r.close(false, []string{"0x1"}, nil)
-		require.True(t, c.Complete)
-		require.Equal(t, []string{"Person.home"}, c.Written)
-		require.Empty(t, c.Objects)
-	})
-
-	t.Run("nobody listening: nothing is read", func(t *testing.T) {
-		var r *changeReader
-		r.read([]*dgoapi.Mutation{{SetJson: []byte(`{}`)}}, nil)
-		require.Nil(t, r.change(nil, nil, nil))
-	})
-}
 
 const factsSchema = `
 interface Owner {

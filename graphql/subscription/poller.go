@@ -153,7 +153,6 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 			Scope:        inv.Scope,
 			Change:       inv.Change,
 			Writes:       inv.Writes,
-			Shadow:       inv.Shadow,
 		})
 	}
 
@@ -162,13 +161,6 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 
 // OnInvalidate is the broker callback. It routes incoming invalidations to the correct poll buckets.
 func (p *Poller) OnInvalidate(msg *InvalidationMessage) {
-	if resolve.SubscriptionCompare {
-		p.compare(msg)
-	}
-	if msg.Shadow {
-		// the GraphQL layer's account, kept only to be compared
-		return
-	}
 	holding, mentioning := p.dependencyReg.AffectedBuckets(msg.UIDs, msg.Types, msg.Predicates)
 	if len(holding)+len(mentioning) == 0 {
 		return
