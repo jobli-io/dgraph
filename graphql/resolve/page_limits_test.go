@@ -56,6 +56,10 @@ func TestPageSizesOfADeployment(t *testing.T) {
 	require.Regexp(t, `Shelf\.more : Shelf\.more[^\n]*\(first: 300\)`, asked, "a page over the limit is cut to it")
 	fromTheEnd := rewrittenAsACaller(t, sch, `query { queryShelf(first: -1000) { id } }`, caller)
 	require.Regexp(t, `first: -300\)`, fromTheEnd, "from either end")
+	// 0 is "no page" to the store: under a largest page it is the largest page
+	zero := rewrittenAsACaller(t, sch, `query { queryShelf(first: 0) { id more(first: 0) { title } } }`, caller)
+	require.Regexp(t, `ShelfRoot as var\(func: uid\(Shelf_\d+\), first: 300\)`, zero)
+	require.Regexp(t, `Shelf\.more : Shelf\.more[^\n]*\(first: 300\)`, zero)
 
 	// one record is not a list
 	one := rewrittenAsACaller(t, sch, `query { getShelf(id: "0x1") { id } }`, caller)

@@ -4142,9 +4142,12 @@ func addPagination(q *dql.GraphQuery, field schema.Field, authRw *authRewriter) 
 	if first != nil {
 		text := fmt.Sprintf("%v", first)
 		if max > 0 {
-			// a page from either end (a negative first counts from the last record)
+			// a page from either end (a negative first counts from the last record). 0 is
+			// "no page" to the store, so under a largest page it is the largest page.
 			if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-				if n > max {
+				if n == 0 {
+					text = strconv.FormatInt(max, 10)
+				} else if n > max {
 					text = strconv.FormatInt(max, 10)
 				} else if n < -max {
 					text = strconv.FormatInt(-max, 10)
