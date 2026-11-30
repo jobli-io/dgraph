@@ -38,6 +38,10 @@ type InvalidationMessage struct {
 	Change *resolve.Change `json:"change,omitempty"`
 	// Origin names the alpha that published the message.
 	Origin string `json:"origin,omitempty"`
+	// Writes, when set, is what was committed in the partition: an alpha that takes
+	// the message forgets what it remembered about callers by it
+	// (resolve/partition_writes.go). Such a message names no record.
+	Writes *resolve.CommittedWrites `json:"writes,omitempty"`
 }
 
 // origin names this process. An alpha whose peers are on its own host (addresses it

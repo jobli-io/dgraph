@@ -65,6 +65,7 @@ func withTenantRules(ctx context.Context, sch schema.Schema, f schema.Field, als
 	g := &callerGrants{
 		ns:      ns,
 		epoch:   grantsEpoch(ns),
+		reading: readsCollectorOf(ctx),
 		claims:  claims.AuthVariables,
 		caller:  string(caller),
 		answers: make(map[*schema.RuleNode]answer),

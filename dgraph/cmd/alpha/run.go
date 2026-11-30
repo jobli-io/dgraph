@@ -243,11 +243,13 @@ they form a Raft group and provide synchronous replication.
 		Flag("max-first",
 			"The largest page size (first) a list in a GraphQL query may ask for; a larger one "+
 				"is cut to it. 0, the default, sets no limit.").
-		Flag("first-exempt-claim",
-			"With first-exempt-values: a token claim whose listed values name callers "+
-				"default-first and max-first do not apply to (the deployment's own services).").
-		Flag("first-exempt-values",
-			"Comma-separated values of first-exempt-claim.").
+		Flag("first-default-claim",
+			"A numeric claim of the caller's token that, where present, is used in place of "+
+				"default-first for that caller (0 for none). Whoever signs the tokens sets it, "+
+				"for example from the caller's tier.").
+		Flag("first-max-claim",
+			"A numeric claim of the caller's token that, where present, is used in place of "+
+				"max-first for that caller (0 for none).").
 		String())
 
 	flag.String("cdc", worker.CDCDefaults, z.NewSuperFlagHelp(worker.CDCDefaults).
@@ -872,7 +874,7 @@ func run() {
 		worker.GraphQLDefaults)
 	x.Config.GraphQLDebug = x.Config.GraphQL.GetBool("debug")
 	resolve.SetPageLimits(int(x.Config.GraphQL.GetInt64("default-first")), int(x.Config.GraphQL.GetInt64("max-first")),
-		x.Config.GraphQL.GetString("first-exempt-claim"), strings.Split(x.Config.GraphQL.GetString("first-exempt-values"), ","))
+		x.Config.GraphQL.GetString("first-default-claim"), x.Config.GraphQL.GetString("first-max-claim"))
 	if x.Config.GraphQL.GetString("lambda-url") != "" {
 		graphqlLambdaUrl, err := url.Parse(x.Config.GraphQL.GetString("lambda-url"))
 		if err != nil {

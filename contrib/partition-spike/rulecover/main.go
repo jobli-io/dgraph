@@ -98,8 +98,12 @@ func dropLambdaDirectives(s string) string {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: rulecover <schema file>")
+	// rulecover <schema file> predicates: the predicates the schema's rules read,
+	// which are the ones a write to which makes an alpha forget what it remembered
+	// about every caller of the partition.
+	listPredicates := len(os.Args) == 3 && os.Args[2] == "predicates"
+	if len(os.Args) != 2 && !listPredicates {
+		fmt.Fprintln(os.Stderr, "usage: rulecover <schema file> [predicates]")
 		os.Exit(2)
 	}
 	text, err := os.ReadFile(os.Args[1])
@@ -119,6 +123,19 @@ func main() {
 		os.Exit(1)
 	}
 	sch.SetMeta(h.MetaInfo())
+	if listPredicates {
+		read, all := sch.RulePredicates()
+		names := make([]string, 0, len(read))
+		for p := range read {
+			names = append(names, p)
+		}
+		sort.Strings(names)
+		for _, p := range names {
+			fmt.Println(p)
+		}
+		fmt.Fprintf(os.Stderr, "%d predicates read by the rules; every write counts: %v\n", len(names), all)
+		return
+	}
 
 	type ops struct {
 		t                          schema.Type

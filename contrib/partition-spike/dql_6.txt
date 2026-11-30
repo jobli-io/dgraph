@@ -1,0 +1,67 @@
+{ queryUser(filter: { userId: { eq: "<sub>" } }) { id hasIAMBinding { id forRole { id name permission } forResource { id __typename ... on Group { id name iconfont } } } } }
+-----
+query {
+  queryUser(func: uid(UserRoot)) {
+    User.id : uid
+    User.hasIAMBinding : User.hasIAMBinding @filter(uid(IAMBinding_1)) {
+      IAMBinding.id : uid
+      IAMBinding.forRole : IAMBinding.forRole @filter(uid(IAMRole_3)) {
+        IAMRole.id : uid
+        IAMRole.name : IAMRole.name
+        IAMRole.permission : IAMRole.permission
+      }
+      IAMBinding.forResource : IAMBinding.forResource @filter(uid(IAMResource_7)) {
+        dgraph.type
+        IAMResource.id : uid
+        Group.id : uid
+        Group.name : Group.name
+        Group.iconfont : IconfontOwner.iconfont
+      }
+    }
+  }
+  UserRoot as var(func: uid(User_21)) @filter(NOT (eq(Recordable.deleted, true)))
+  User_21 as var(func: type(User)) @filter(eq(User.userId, "<sub>"))
+  var(func: uid(UserRoot)) {
+    IAMBinding_2 as User.hasIAMBinding
+  }
+  IAMBinding_Auth20 as var(func: uid(IAMBinding_2)) @filter((uid_in(Manageable.managedBy, uid(IAMBinding_Auth20_managedBy)))) @cascade {
+    dgraph.type
+  }
+  IAMBinding_Auth20_managedBy as var(func: type(Plugin)) @filter((eq(Recordable.deleted, false) OR (NOT (has(Recordable.deleted)))))
+  IAMBinding_1 as var(func: uid(IAMBinding_2)) @filter(((type(IAMBinding) AND NOT (has(Manageable.managedBy))) OR uid(IAMBinding_Auth20)))
+  var(func: uid(IAMBinding_1)) {
+    IAMRole_4 as IAMBinding.forRole
+  }
+  IAMRole_Auth6 as var(func: uid(IAMRole_4)) @filter((uid_in(Manageable.managedBy, uid(IAMBinding_Auth20_managedBy)))) @cascade {
+    dgraph.type
+  }
+  IAMRole_3 as var(func: uid(IAMRole_4)) @filter(((type(IAMRole) AND NOT (has(Manageable.managedBy))) OR uid(IAMRole_Auth6)))
+  var(func: uid(IAMBinding_1)) {
+    IAMResource_8 as IAMBinding.forResource
+  }
+  Group_9 as var(func: uid(IAMResource_8)) @filter(type(Group))
+  Group_Auth10 as var(func: uid(Group_9)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  Group_Auth11 as var(func: uid(Group_9)) @filter((uid_in(Manageable.managedBy, uid(IAMBinding_Auth20_managedBy)))) @cascade {
+    dgraph.type
+  }
+  Group_Auth12 as var(func: uid(Group_9)) @filter(NOT (eq(Recordable.deleted, true))) @cascade {
+    dgraph.type
+  }
+  JobBoard_13 as var(func: uid(IAMResource_8)) @filter(type(JobBoard))
+  JobBoard_Auth14 as var(func: uid(JobBoard_13)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobBoard_Auth15 as var(func: uid(JobBoard_13)) @filter((uid_in(Manageable.managedBy, uid(IAMBinding_Auth20_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobBoard_Auth16 as var(func: uid(JobBoard_13)) @filter(NOT (eq(Recordable.deleted, true))) @cascade {
+    dgraph.type
+  }
+  Candidate_17 as var(func: uid(IAMResource_8)) @filter(type(Candidate))
+  Candidate_Auth18 as var(func: uid(Candidate_17)) @filter(NOT (eq(Recordable.deleted, true))) @cascade {
+    dgraph.type
+  }
+  IAMResource_7 as var(func: uid(IAMResource_8)) @filter(((type(Group) AND ((uid(Group_Auth10) OR uid(Group_Auth11)) AND uid(Group_Auth12))) OR (type(JobBoard) AND ((uid(JobBoard_Auth14) OR uid(JobBoard_Auth15)) AND uid(JobBoard_Auth16))) OR (type(Candidate) AND uid(Candidate_Auth18)) OR type(Workspace)))
+}

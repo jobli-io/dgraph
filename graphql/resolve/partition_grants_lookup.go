@@ -274,9 +274,9 @@ func (g *callerGrants) notRemembered(need []question) []question {
 			continue
 		}
 		a, ok := grantsConf.byRule[ruleKey{ns: g.ns, caller: g.caller, rule: q.rule}]
-		if ok && now.Before(a.until) && a.epoch == g.epoch {
+		if ok && now.Before(a.until) && g.believes(a) {
 			grantsConf.remembered.Add(1)
-			g.answers[q.rule] = a
+			g.answers[q.rule] = g.used(a)
 			continue
 		}
 		left = append(left, q)
@@ -287,7 +287,7 @@ func (g *callerGrants) notRemembered(need []question) []question {
 // remember keeps a for this request and, for the ttl counted from when the
 // question was put, for the caller's later ones.
 func (g *callerGrants) remember(rule *schema.RuleNode, a answer, asked time.Time) {
-	g.answers[rule] = a
+	g.answers[rule] = g.used(a)
 	if grantsConf.ttl <= 0 {
 		return
 	}
@@ -410,7 +410,9 @@ func (g *callerGrants) read(need []question) bool {
 	p, kept := g.prepare(need)
 	for _, rule := range p.unknown {
 		// As when it is asked on its own: not a question, the rule stays.
-		g.remember(rule, answer{unknown: true}, asked)
+		// which rules are not questions is a matter of the schema, not of the data:
+		// it read nothing a write can change
+		g.remember(rule, answer{unknown: true, reads: []string{}}, asked)
 	}
 	if len(p.slots) == 0 {
 		return true
@@ -426,11 +428,14 @@ func (g *callerGrants) read(need []question) bool {
 			"asking one at a time: %v", len(p.slots), g.ns, err)
 		return false
 	}
+	// every answer of the read is taken to have read what the whole read did
+	reads := readsOf(p.query)
 	for _, s := range p.slots {
 		a, err := answerOf(out[s.all], out[s.held], out[s.passed], s.passed != "")
 		if err != nil {
 			return false
 		}
+		a.reads = reads
 		g.remember(s.rule, a, asked)
 	}
 	glog.V(2).Infof("partition grants: read %d questions together in namespace %d: %d blocks of %d, "+

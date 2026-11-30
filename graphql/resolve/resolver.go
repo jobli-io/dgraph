@@ -645,7 +645,6 @@ func (r *RequestResolver) Resolve(ctx context.Context, gqlReq *schema.Request) (
 			if allSuccessful && res != nil && len(res.Data) > 0 {
 				triggerMutationInvalidation(mctx, m, res.Data, res.Change)
 				forgetPlacesAfter(r.schema, m, res.Change)
-				forgetGrantsAfter(mctx, r.schema, res.Change)
 			}
 		}
 	case op.IsSubscription():
@@ -854,6 +853,9 @@ type Invalidation struct {
 	Scope                   map[string]string
 	// Change is what the mutation wrote, when it could say (see change_facts.go).
 	Change *Change
+	// Writes, when set, is the whole message: what was committed in the partition,
+	// for the other alphas to forget by (partition_writes.go).
+	Writes *CommittedWrites
 }
 
 // invalidationScope returns the claims that say which scope a record of the type m

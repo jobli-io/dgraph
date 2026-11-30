@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -51,6 +52,8 @@ type AuthMeta struct {
 	JWKUrls         []string
 	jwkSet          []*jose.JSONWebKeySet
 	expiryTime      []time.Time
+	// jwkTried is when each key set was last fetched outside its time (see refetch).
+	jwkTried        []time.Time
 	RSAPublicKey    *rsa.PublicKey `json:"-"` // Ignoring this field
 	Header          string
 	Namespace       string
@@ -383,42 +386,98 @@ func GetJwtToken(ctx context.Context) string {
 	return jwtToken[0]
 }
 
+// jwkLock guards every AuthMeta's key sets and their times: a set is replaced while
+// requests are being verified against it.
+var jwkLock sync.RWMutex
+
+// jwkRetry is how soon a key set is fetched again after a fetch that failed, and how
+// often at most it is fetched because a token named a key it does not hold.
+const jwkRetry = 30 * time.Second
+
+var errUnknownKid = errors.New("Invalid kid")
+
 // validateThroughJWKUrl validates the JWT token against the given list of JWKUrls.
 // It returns an error only if the token is not validated against even one of the
 // JWKUrl.
+//
+// SPIKE: the key sets are kept as the URL's Cache-Control says and fetched again when
+// that runs out, by one request at a time. A fetch that fails leaves the keys held in
+// place (the tokens they verify are no less valid because the URL is down) and is
+// tried again after jwkRetry; it used to fail the request after three tries ten
+// seconds apart, and every request after it. A token that names a key the set does
+// not hold has the set fetched once more, at most every jwkRetry: that is how a key
+// the signer has just begun to use is learned before the set would have run out.
 func (a *AuthMeta) validateThroughJWKUrl(jwtStr string) (*jwt.Token, error) {
 	var err error
 	var token *jwt.Token
 	for i := range a.JWKUrls {
 		if a.isExpired(i) {
-			err = a.refreshJWK(i)
-			if err != nil {
-				return nil, errors.Wrap(err, "while refreshing JWK from the URL")
-			}
+			a.refetch(i, false)
 		}
-
-		token, err = jwt.ParseWithClaims(
-			jwtStr,
-			&CustomClaims{authMeta: a},
-			func(token *jwt.Token) (interface{}, error) {
-				kid := token.Header["kid"]
-				if kid == nil {
-					return nil, errors.Errorf("kid not present in JWT")
-				}
-
-				signingKeys := a.jwkSet[i].Key(kid.(string))
-				if len(signingKeys) == 0 {
-					return nil, errors.Errorf("Invalid kid")
-				}
-				return signingKeys[0].Key, nil
-			},
-		)
-
+		token, err = a.parseWithKeySet(jwtStr, i)
 		if err == nil {
 			return token, nil
 		}
+		if errors.Is(err, errUnknownKid) && a.refetch(i, true) {
+			if token, err = a.parseWithKeySet(jwtStr, i); err == nil {
+				return token, nil
+			}
+		}
 	}
 	return nil, err
+}
+
+func (a *AuthMeta) parseWithKeySet(jwtStr string, i int) (*jwt.Token, error) {
+	return jwt.ParseWithClaims(
+		jwtStr,
+		&CustomClaims{authMeta: a},
+		func(token *jwt.Token) (interface{}, error) {
+			kid, _ := token.Header["kid"].(string)
+			if kid == "" {
+				return nil, errors.Errorf("kid not present in JWT")
+			}
+			jwkLock.RLock()
+			defer jwkLock.RUnlock()
+			if a.jwkSet[i] == nil {
+				return nil, errUnknownKid
+			}
+			signingKeys := a.jwkSet[i].Key(kid)
+			if len(signingKeys) == 0 {
+				return nil, errUnknownKid
+			}
+			return signingKeys[0].Key, nil
+		},
+	)
+}
+
+// refetch fetches the key set at i again, unless another request has just done so
+// (for an unknown key: within jwkRetry). It reports whether the set was fetched.
+func (a *AuthMeta) refetch(i int, unknownKid bool) bool {
+	jwkLock.Lock()
+	if len(a.jwkTried) != len(a.JWKUrls) {
+		a.jwkTried = make([]time.Time, len(a.JWKUrls))
+	}
+	now := time.Now()
+	if unknownKid {
+		if now.Sub(a.jwkTried[i]) < jwkRetry {
+			jwkLock.Unlock()
+			return false
+		}
+	} else if a.expiryTime[i].IsZero() || !now.After(a.expiryTime[i]) {
+		// another request fetched it while this one waited
+		jwkLock.Unlock()
+		return true
+	}
+	a.jwkTried[i] = now
+	// whatever comes of the fetch, the next request does not also make it
+	a.expiryTime[i] = now.Add(jwkRetry)
+	jwkLock.Unlock()
+
+	if err := a.FetchJWK(i); err != nil {
+		glog.Warningf("could not fetch the JWKs at %s, keeping the keys held: %v", a.JWKUrls[i], err)
+		return false
+	}
+	return true
 }
 
 func (a *AuthMeta) validateJWTCustomClaims(jwtStr string) (*CustomClaims, error) {
@@ -512,7 +571,10 @@ func (a *AuthMeta) FetchJWK(i int) error {
 		}
 	}()
 
-	data, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return errors.Errorf("the JWKUrl answered %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return err
 	}
@@ -527,9 +589,13 @@ func (a *AuthMeta) FetchJWK(i int) error {
 		return err
 	}
 
-	a.jwkSet[i] = &jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, len(jwkArray.JWKs))}
+	if len(jwkArray.JWKs) == 0 {
+		// an answer with no keys is not a key set: the keys held are kept
+		return errors.Errorf("the JWKUrl answered with no keys")
+	}
+	set := &jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, len(jwkArray.JWKs))}
 	for k, jwk := range jwkArray.JWKs {
-		err = a.jwkSet[i].Keys[k].UnmarshalJSON(jwk)
+		err = set.Keys[k].UnmarshalJSON(jwk)
 		if err != nil {
 			return err
 		}
@@ -543,6 +609,9 @@ func (a *AuthMeta) FetchJWK(i int) error {
 		maxAge, _ = ParseMaxAge(resp.Header["Cache-Control"][0])
 	}
 
+	jwkLock.Lock()
+	defer jwkLock.Unlock()
+	a.jwkSet[i] = set
 	if maxAge == 0 {
 		a.expiryTime[i] = time.Time{}
 	} else {
@@ -552,23 +621,13 @@ func (a *AuthMeta) FetchJWK(i int) error {
 	return nil
 }
 
-func (a *AuthMeta) refreshJWK(i int) error {
-	var err error
-	for range 3 {
-		err = a.FetchJWK(i)
-		if err == nil {
-			return nil
-		}
-		time.Sleep(10 * time.Second)
-	}
-	return err
-}
-
 // To check whether JWKs are expired or not
 // if expiryTime is equal to 0 which means there
 // is no expiry time of the JWKs, so it always
 // returns false
 func (a *AuthMeta) isExpired(i int) bool {
+	jwkLock.RLock()
+	defer jwkLock.RUnlock()
 	if a.expiryTime[i].IsZero() {
 		return false
 	}

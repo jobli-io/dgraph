@@ -1,0 +1,11 @@
+{ queryCandidate(first: 10, filter: { firstName: { regexp: "/^jo/i" } }) { id firstName lastName } }
+-----
+query {
+  queryCandidate(func: uid(CandidateRoot)) {
+    Candidate.id : uid
+    Candidate.firstName : Candidate.firstName
+    Candidate.lastName : Candidate.lastName
+  }
+  CandidateRoot as var(func: uid(Candidate_1), first: 10) @filter(NOT (eq(Recordable.deleted, true)))
+  Candidate_1 as var(func: type(Candidate)) @filter(regexp(Candidate.firstName, /^jo/i))
+}

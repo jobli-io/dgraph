@@ -271,3 +271,24 @@ func PartitionHeaderResolver(ctx context.Context) (context.Context, error) {
 	}
 	return AttachNamespace(ctx, ns), nil
 }
+
+// ruleWriteNoter is told what a committed transaction wrote in a namespace: the
+// predicates, the types of the records it made (or took a type from), and all when
+// it could not be said record by record (a delete of everything a record has). The
+// GraphQL layer sets it, to forget what it remembered about callers that such a write
+// can have changed (graphql/resolve). It is here because the transaction layer
+// (edgraph) cannot import that package.
+var ruleWriteNoter func(ns uint64, preds, types []string, all bool)
+
+// SetRuleWriteNoter sets the function NoteCommittedWrites calls.
+func SetRuleWriteNoter(f func(ns uint64, preds, types []string, all bool)) { ruleWriteNoter = f }
+
+// NoteCommittedWrites reports what a committed transaction wrote in ns.
+func NoteCommittedWrites(ns uint64, preds, types []string, all bool) {
+	if f := ruleWriteNoter; f != nil && (all || len(preds) > 0 || len(types) > 0) {
+		f(ns, preds, types, all)
+	}
+}
+
+// CommittedWritesNoted reports whether anyone is listening.
+func CommittedWritesNoted() bool { return ruleWriteNoter != nil }

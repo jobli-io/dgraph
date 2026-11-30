@@ -704,6 +704,10 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 		if err == x.ErrConflict {
 			err = status.Error(codes.FailedPrecondition, err.Error())
 		}
+		if err == nil {
+			// kept until the transaction commits (committed_writes.go)
+			noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, false)
+		}
 
 		return err
 	}
@@ -719,6 +723,7 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 
 		resp.Txn.Aborted = true
 		_, _ = worker.CommitOverNetwork(ctx, resp.Txn)
+		noteTxnEnd(resp.Txn.GetStartTs(), false)
 
 		if err == x.ErrConflict {
 			// We have already aborted the transaction, so the error message should reflect that.
@@ -739,9 +744,11 @@ func (s *Server) doMutate(ctx context.Context, qc *queryContext, resp *api.Respo
 			err = status.Error(codes.Aborted, err.Error())
 			resp.Txn.Aborted = true
 		}
+		noteTxnEnd(resp.Txn.GetStartTs(), false)
 
 		return err
 	}
+	noteMutation(ns, resp.Txn.GetStartTs(), qc.gmuList, true)
 
 	// CommitNow was true, no need to send keys.
 	resp.Txn.Keys = resp.Txn.Keys[:0]
@@ -2272,6 +2279,9 @@ func (s *Server) CommitOrAbort(ctx context.Context, tc *api.TxnContext) (*api.Tx
 
 	span.AddEvent("Txn Context received", trace.WithAttributes(attribute.Stringer("txn", tc)))
 	commitTs, err := worker.CommitOverNetwork(ctx, tc)
+	// what the transaction wrote is told now that it has committed, and forgotten if
+	// it has not (committed_writes.go)
+	noteTxnEnd(tc.StartTs, err == nil && !tc.Aborted)
 	if err == dgo.ErrAborted {
 		// If err returned is dgo.ErrAborted and tc.Aborted was set, that means the client has
 		// aborted the transaction by calling txn.Discard(). Hence return a nil error.

@@ -1,0 +1,13 @@
+{ queryNotification(first: 20) { id } }
+-----
+query {
+  queryNotification(func: uid(NotificationRoot)) {
+    Notification.id : uid
+  }
+  NotificationRoot as var(func: uid(Notification_1), first: 20) @filter(uid(Notification_Auth2))
+  Notification_1 as var(func: type(Notification))
+  Notification_Auth2 as var(func: uid(Notification_1)) @filter((uid(Notification_Auth2_recipient))) @cascade
+  var(func: eq(User.userId, "<sub>")) @filter(type(User)) {
+    Notification_Auth2_recipient as User.notifications
+  }
+}

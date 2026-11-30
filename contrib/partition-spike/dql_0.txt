@@ -1,0 +1,68 @@
+{ queryCandidate(first: 25, order: { desc: createdAt }) { id firstName lastName email ownedBy { id displayName } inGroup { id name } hasTag { id name } hasNote(first: 3) { id } hasApplication(first: 3) { id forJob { id title } } } aggregateCandidate { count } }
+-----
+query {
+  queryCandidate(func: uid(CandidateRoot), orderdesc: Recordable.createdAt) {
+    Candidate.id : uid
+    Candidate.firstName : Candidate.firstName
+    Candidate.lastName : Candidate.lastName
+    Candidate.email : Candidate.email
+    Candidate.ownedBy : Ownable.ownedBy @filter(uid(User_1)) {
+      User.id : uid
+      User.displayName : User.displayName
+    }
+    Candidate.inGroup : Groupable.inGroup @filter(uid(Group_3)) {
+      Group.id : uid
+      Group.name : Group.name
+    }
+    Candidate.hasTag : Tagable.hasTag @filter(uid(Tag_5)) {
+      Tag.id : uid
+      Tag.name : Tag.name
+    }
+    Candidate.hasNote : NoteOwner.hasNote @filter(uid(Note_8)) (first: 3) {
+      Note.id : uid
+    }
+    Candidate.hasApplication : Candidate.hasApplication @filter(uid(Application_11)) (first: 3) {
+      Application.id : uid
+      Application.forJob : Application.forJob @filter(uid(Job_13)) {
+        Job.id : uid
+        Job.title : Job.title
+      }
+    }
+  }
+  CandidateRoot as var(func: uid(Candidate_17), orderdesc: Recordable.createdAt, first: 25) @filter(NOT (eq(Recordable.deleted, true)))
+  Candidate_17 as var(func: type(Candidate))
+  var(func: uid(CandidateRoot)) {
+    User_2 as Ownable.ownedBy
+  }
+  User_1 as var(func: uid(User_2))
+  var(func: uid(CandidateRoot)) {
+    Group_4 as Groupable.inGroup
+  }
+  Group_3 as var(func: uid(Group_4))
+  var(func: uid(CandidateRoot)) {
+    Tag_6 as Tagable.hasTag
+  }
+  Tag_5 as var(func: uid(Tag_6)) @filter((type(Tag) AND NOT (eq(Recordable.deleted, true))))
+  var(func: uid(CandidateRoot)) {
+    Note_9 as NoteOwner.hasNote
+  }
+  Note_8 as var(func: uid(Note_9)) @filter((type(Note) AND NOT (eq(Recordable.deleted, true))))
+  var(func: uid(CandidateRoot)) {
+    Application_12 as Candidate.hasApplication
+  }
+  Application_11 as var(func: uid(Application_12)) @filter((type(Application) AND NOT (eq(Recordable.deleted, true))))
+  var(func: uid(Application_11)) {
+    Job_14 as Application.forJob
+  }
+  Job_13 as var(func: uid(Job_14)) @filter((type(Job) AND NOT (eq(Recordable.deleted, true))))
+}
+query {
+  aggregateCandidate() {
+    CandidateAggregateResult.count : max(val(countVar))
+  }
+  CandidateRoot as var(func: uid(Candidate_1)) @filter(NOT (eq(Recordable.deleted, true)))
+  Candidate_1 as var(func: type(Candidate))
+  var(func: uid(CandidateRoot)) {
+    countVar as count(uid)
+  }
+}

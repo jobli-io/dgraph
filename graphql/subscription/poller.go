@@ -147,6 +147,7 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 			HasNamespace: inv.HasNamespace,
 			Scope:        inv.Scope,
 			Change:       inv.Change,
+			Writes:       inv.Writes,
 		})
 	}
 
@@ -155,6 +156,10 @@ func NewPoller(globalEpoch *uint64, resolver *resolve.RequestResolver) *Poller {
 
 // OnInvalidate is the broker callback. It routes incoming invalidations to the correct poll buckets.
 func (p *Poller) OnInvalidate(msg *InvalidationMessage) {
+	if msg.Writes != nil {
+		// a note between alphas of what was committed; it names no record to look at
+		return
+	}
 	holding, mentioning := p.dependencyReg.AffectedBuckets(msg.UIDs, msg.Types, msg.Predicates)
 	if len(holding)+len(mentioning) == 0 {
 		return

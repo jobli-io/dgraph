@@ -1,0 +1,22 @@
+{ queryTask(first: 50) { id title forResource { __typename } } }
+-----
+query {
+  queryTask(func: uid(TaskRoot)) {
+    Task.id : uid
+    Task.title : Task.title
+    Task.forResource : Task.forResource @filter(uid(TaskOwner_1)) {
+      dgraph.type
+      dgraph.uid : uid
+    }
+  }
+  TaskRoot as var(func: uid(Task_3), first: 50) @filter((uid(Task_Auth4) AND NOT (eq(Recordable.deleted, true))))
+  Task_3 as var(func: type(Task))
+  Task_Auth4 as var(func: uid(Task_3)) @filter((uid(Task_Auth4_ownedBy))) @cascade
+  var(func: eq(User.status, "ACTIVE")) @filter(((eq(User.userId, "<sub>")) AND type(User))) {
+    Task_Auth4_ownedBy as User.ownsResource
+  }
+  var(func: uid(TaskRoot)) {
+    TaskOwner_2 as Task.forResource
+  }
+  TaskOwner_1 as var(func: uid(TaskOwner_2))
+}

@@ -1,0 +1,22 @@
+{ queryCreateRecord(first: 25) { id forResource { __typename } } }
+-----
+query {
+  queryCreateRecord(func: uid(CreateRecordRoot)) {
+    CreateRecord.id : uid
+    CreateRecord.forResource : CreateRecord.forResource @filter(uid(Recordable_1)) {
+      dgraph.type
+      dgraph.uid : uid
+    }
+  }
+  CreateRecordRoot as var(func: uid(CreateRecord_3), first: 25) @filter(uid(CreateRecord_Auth4))
+  CreateRecord_3 as var(func: type(CreateRecord))
+  CreateRecord_Auth4 as var(func: uid(CreateRecord_3)) @cascade {
+    CreateRecord.forResource : CreateRecord.forResource @filter(((type(Workspace) OR type(Group) OR type(Plugin) OR type(Tag) OR type(CompanyStatus) OR type(ContactStatus) OR type(ApplicationStatus) OR type(CandidateStatus) OR type(JobStatus) OR type(PlacementStatus) OR type(CompanyView) OR type(DashboardView) OR type(JobAdView) OR type(ContactView) OR type(ApplicationView) OR type(CandidateView) OR type(JobView) OR type(PlacementView) OR type(User) OR type(BillingAccount) OR type(UserInvitation) OR type(Address) OR type(JobCloseRecord) OR type(Attachment) OR type(DocumentTemplate) OR type(Note) OR type(NoteType) OR type(EmailOutbound) OR type(EmailOutboundSignatureTemplate) OR type(Job) OR type(JobBoard) OR type(AdPostRecord) OR type(JobAd) OR type(Candidate) OR type(Company) OR type(Contact) OR type(Application) OR type(Placement) OR type(Billing) OR type(Form) OR type(SettingsForm) OR type(PortalForm) OR type(ScreeningForm) OR type(FormData) OR type(Automation) OR type(AutomationActivity) OR type(McpServer) OR type(McpTool) OR type(Skill) OR type(Agent) OR type(ComplianceRule) OR type(ComplianceRequirement) OR type(JobMatchingCriterion) OR type(ApplicationMatchAssessment) OR type(ApplicationCriterionScore)) AND NOT (eq(Recordable.deleted, true)))) {
+      dgraph.type
+    }
+  }
+  var(func: uid(CreateRecordRoot)) {
+    Recordable_2 as CreateRecord.forResource
+  }
+  Recordable_1 as var(func: uid(Recordable_2))
+}

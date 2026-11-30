@@ -55,6 +55,7 @@ import probe_target_lambda as T
 import proof_real as P
 import real_services as RS
 import spike_lambda as L
+import spike_rs256 as RS256
 import target_state as TS
 from spikelib import ROOT, Cluster
 
@@ -142,6 +143,10 @@ def main():
     # alpha is on the host
     schema = open(os.path.join(P.JOBLI, "graph", ".graphql")).read().replace(
         "http://automation:8080", automation).replace("http://agents:8000", agents)
+    if RS256.on():
+        # tokens are signed RS256 and verified against the stand-in gateway's key set
+        jwk_url = "http://localhost:%d%s" % (TS.GATEWAY_PORT, RS256.JWKS_PATH)
+        schema, fallback = RS256.schema_for(schema, jwk_url), RS256.schema_for(fallback, jwk_url)
     bundle = L.build()
     # the proof cluster's ports: what the copy holds was written for them
     # SPIKE_DEBUG=1: the alpha answers ?debug=true with the DQL a request compiled to

@@ -1,0 +1,39 @@
+{ queryCandidate(first: 1) { id firstName hasNote { id } hasAttachment { id } hasUpdateRecord(first: 20) { id setPatch } hasCreateRecord { id } } }
+-----
+query {
+  queryCandidate(func: uid(CandidateRoot)) {
+    Candidate.id : uid
+    Candidate.firstName : Candidate.firstName
+    Candidate.hasNote : NoteOwner.hasNote @filter(uid(Note_1)) {
+      Note.id : uid
+    }
+    Candidate.hasAttachment : AttachmentOwner.hasAttachment @filter(uid(Attachment_4)) {
+      Attachment.id : uid
+    }
+    Candidate.hasUpdateRecord : Recordable.hasUpdateRecord @filter(uid(UpdateRecord_7)) (first: 20) {
+      UpdateRecord.id : uid
+      UpdateRecord.setPatch : UpdateRecord.setPatch
+    }
+    Candidate.hasCreateRecord : Recordable.hasCreateRecord @filter(uid(CreateRecord_9)) {
+      CreateRecord.id : uid
+    }
+  }
+  CandidateRoot as var(func: uid(Candidate_11), first: 1) @filter(NOT (eq(Recordable.deleted, true)))
+  Candidate_11 as var(func: type(Candidate))
+  var(func: uid(CandidateRoot)) {
+    Note_2 as NoteOwner.hasNote
+  }
+  Note_1 as var(func: uid(Note_2)) @filter((type(Note) AND NOT (eq(Recordable.deleted, true))))
+  var(func: uid(CandidateRoot)) {
+    Attachment_5 as AttachmentOwner.hasAttachment
+  }
+  Attachment_4 as var(func: uid(Attachment_5)) @filter((type(Attachment) AND NOT (eq(Recordable.deleted, true))))
+  var(func: uid(CandidateRoot)) {
+    UpdateRecord_8 as Recordable.hasUpdateRecord
+  }
+  UpdateRecord_7 as var(func: uid(UpdateRecord_8))
+  var(func: uid(CandidateRoot)) {
+    CreateRecord_10 as Recordable.hasCreateRecord
+  }
+  CreateRecord_9 as var(func: uid(CreateRecord_10))
+}

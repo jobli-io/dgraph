@@ -1,0 +1,51 @@
+{ queryJob(first: 25, order: { desc: createdAt }) { id title ownedBy { id displayName } inGroup { id name } forCompany { id name } hasApplication(first: 3) { id } } aggregateJob { count } }
+-----
+query {
+  queryJob(func: uid(JobRoot), orderdesc: Recordable.createdAt) {
+    Job.id : uid
+    Job.title : Job.title
+    Job.ownedBy : Ownable.ownedBy @filter(uid(User_1)) {
+      User.id : uid
+      User.displayName : User.displayName
+    }
+    Job.inGroup : Groupable.inGroup @filter(uid(Group_3)) {
+      Group.id : uid
+      Group.name : Group.name
+    }
+    Job.forCompany : Job.forCompany @filter(uid(Company_5)) {
+      Company.id : uid
+      Company.name : Company.name
+    }
+    Job.hasApplication : Job.hasApplication @filter(uid(Application_8)) (first: 3) {
+      Application.id : uid
+    }
+  }
+  JobRoot as var(func: uid(Job_11), orderdesc: Recordable.createdAt, first: 25) @filter(NOT (eq(Recordable.deleted, true)))
+  Job_11 as var(func: type(Job))
+  var(func: uid(JobRoot)) {
+    User_2 as Ownable.ownedBy
+  }
+  User_1 as var(func: uid(User_2))
+  var(func: uid(JobRoot)) {
+    Group_4 as Groupable.inGroup
+  }
+  Group_3 as var(func: uid(Group_4))
+  var(func: uid(JobRoot)) {
+    Company_6 as Job.forCompany
+  }
+  Company_5 as var(func: uid(Company_6)) @filter((type(Company) AND NOT (eq(Recordable.deleted, true))))
+  var(func: uid(JobRoot)) {
+    Application_9 as Job.hasApplication
+  }
+  Application_8 as var(func: uid(Application_9)) @filter((type(Application) AND NOT (eq(Recordable.deleted, true))))
+}
+query {
+  aggregateJob() {
+    JobAggregateResult.count : max(val(countVar))
+  }
+  JobRoot as var(func: uid(Job_1)) @filter(NOT (eq(Recordable.deleted, true)))
+  Job_1 as var(func: type(Job))
+  var(func: uid(JobRoot)) {
+    countVar as count(uid)
+  }
+}

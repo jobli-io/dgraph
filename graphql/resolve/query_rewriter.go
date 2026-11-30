@@ -18,6 +18,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/dgraph-io/dgraph/v25/dql"
+	"github.com/dgraph-io/dgraph/v25/graphql/dgraph"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/x"
@@ -191,7 +192,7 @@ func (qr *queryRewriter) Rewrite(
 		allowedTypesForEdge: make(map[string][]string),
 	}
 	// the page sizes of the deployment are for a caller's own query (addPagination)
-	authRw.limitPages = !declaredRead(ctx)
+	authRw.limitPages = !declaredRead(ctx) && !madeByAService(ctx)
 	if declaredRead(ctx) {
 		// SPIKE: a query the schema declares with @discovery is run as a rule is: the
 		// types' rules are not applied to it (partition_discovery_query.go).
@@ -245,6 +246,10 @@ func (qr *queryRewriter) Rewrite(
 
 	applyQueryPlanInversion(dgQuery)
 	dgQuery = inlineTypedRecordRules(dgQuery)
+	if reading := readsCollectorOf(ctx); reading != nil {
+		// what the query itself reads, beside what the answers behind it read
+		reading.add(readsOf(dgraph.AsString(dgQuery)), true)
+	}
 	noteRun(ctx, dgQuery, authRw.varGen)
 	return dgQuery, vars, nil
 }
@@ -4088,63 +4093,97 @@ func addOrder(q *dql.GraphQuery, field schema.Field) {
 }
 
 // pageLimits are the page sizes of a deployment: the one a list is given when a query
-// asks for none, and the largest a query may ask for. Zero is no limit. exempt names the
-// callers they do not apply to, by a claim of the token and its values.
+// asks for none, and the largest a query may ask for. Zero is no limit. A caller's
+// token can carry its own, in the claims named here: whoever signs the tokens (the
+// gateway, from the caller's tier) then says what each caller gets, and a tier that is
+// not to be limited carries 0. A token without the claim gets the deployment's.
 var pageLimits struct {
 	defaultFirst, maxFirst int64
-	exemptClaim            string
-	exemptValues           map[string]bool
+	defaultClaim, maxClaim string
 }
 
 // SetPageLimits sets the page sizes (see pageLimits). They apply to the lists of a
 // query a caller sends: at its top and under its records. They do not apply to a rule's
 // own query, to the query a mutation reads its result with, to a query the schema
-// declares for a caller with no tenant, or to an exempt caller.
-func SetPageLimits(defaultFirst, maxFirst int, exemptClaim string, exemptValues []string) {
+// declares for a caller with no tenant, or to a request one of the deployment's own
+// services makes under its own identity (which reads lists to act on all of them).
+func SetPageLimits(defaultFirst, maxFirst int, defaultClaim, maxClaim string) {
 	pageLimits.defaultFirst, pageLimits.maxFirst = int64(defaultFirst), int64(maxFirst)
-	pageLimits.exemptClaim = strings.TrimSpace(exemptClaim)
-	pageLimits.exemptValues = make(map[string]bool)
-	for _, v := range exemptValues {
-		if v = strings.TrimSpace(v); v != "" {
-			pageLimits.exemptValues[v] = true
-		}
-	}
+	pageLimits.defaultClaim, pageLimits.maxClaim = strings.TrimSpace(defaultClaim), strings.TrimSpace(maxClaim)
 }
 
-// pagesLimited reports whether the page sizes apply to the query this rewriter is for.
-func (authRw *authRewriter) pagesLimited() bool {
-	if authRw == nil || !authRw.limitPages || authRw.isWritingAuth ||
-		(pageLimits.defaultFirst <= 0 && pageLimits.maxFirst <= 0) {
-		return false
+// pageSizeClaim reads a page size from a claim of the token: a whole number, 0 or more.
+func pageSizeClaim(claims map[string]interface{}, name string) (int64, bool) {
+	if name == "" {
+		return 0, false
 	}
-	if pageLimits.exemptClaim != "" {
-		if v, ok := authRw.authVariables[pageLimits.exemptClaim].(string); ok && pageLimits.exemptValues[v] {
-			return false
+	switch v := claims[name].(type) {
+	case float64:
+		if v >= 0 && v == float64(int64(v)) {
+			return int64(v), true
+		}
+	case int64:
+		return v, v >= 0
+	case int:
+		return int64(v), v >= 0
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= 0 {
+			return n, true
 		}
 	}
-	return true
+	return 0, false
+}
+
+// pageSizes returns the page sizes that apply to the query this rewriter is for:
+// the default and the largest, each 0 for none.
+func (authRw *authRewriter) pageSizes() (def, max int64) {
+	if authRw == nil || !authRw.limitPages || authRw.isWritingAuth {
+		return 0, 0
+	}
+	def, max = pageLimits.defaultFirst, pageLimits.maxFirst
+	if n, ok := pageSizeClaim(authRw.authVariables, pageLimits.defaultClaim); ok {
+		def = n
+	}
+	if n, ok := pageSizeClaim(authRw.authVariables, pageLimits.maxClaim); ok {
+		max = n
+	}
+	if max > 0 && def > max {
+		def = max
+	}
+	return def, max
+}
+
+// madeByAService reports whether the request carries the identity of one of the
+// deployment's own services (x.IsService), as lambda's requests do whoever's token
+// they also carry.
+func madeByAService(ctx context.Context) bool {
+	p := x.PrincipalFrom(ctx)
+	return p != nil && x.IsService(x.RootNamespace, p.Groups)
 }
 
 func addPagination(q *dql.GraphQuery, field schema.Field, authRw *authRewriter) {
 	q.Args = make(map[string]string)
 
-	limited := authRw.pagesLimited() && field.Type() != nil && field.Type().ListType() != nil
+	var def, max int64
+	if field.Type() != nil && field.Type().ListType() != nil {
+		def, max = authRw.pageSizes()
+	}
 	first := field.ArgValue("first")
 	if first != nil {
 		text := fmt.Sprintf("%v", first)
-		if limited && pageLimits.maxFirst > 0 {
+		if max > 0 {
 			// a page from either end (a negative first counts from the last record)
 			if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-				if n > pageLimits.maxFirst {
-					text = strconv.FormatInt(pageLimits.maxFirst, 10)
-				} else if n < -pageLimits.maxFirst {
-					text = strconv.FormatInt(-pageLimits.maxFirst, 10)
+				if n > max {
+					text = strconv.FormatInt(max, 10)
+				} else if n < -max {
+					text = strconv.FormatInt(-max, 10)
 				}
 			}
 		}
 		q.Args["first"] = text
-	} else if limited && pageLimits.defaultFirst > 0 {
-		q.Args["first"] = strconv.FormatInt(pageLimits.defaultFirst, 10)
+	} else if def > 0 {
+		q.Args["first"] = strconv.FormatInt(def, 10)
 	}
 
 	offset := field.ArgValue("offset")

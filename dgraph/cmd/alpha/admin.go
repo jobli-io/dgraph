@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/dgraph-io/dgraph/v25/graphql/admin"
+	"github.com/dgraph-io/dgraph/v25/graphql/resolve"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
 	"github.com/dgraph-io/dgraph/v25/graphql/subscription"
 	"github.com/dgraph-io/dgraph/v25/worker"
@@ -239,6 +240,11 @@ func adminSubscriptionInvalidateHandler(w http.ResponseWriter, r *http.Request) 
 	broker := subscription.GetBroker()
 	if msg.FromHere() {
 		// our own message, sent back by our own broadcast: it was handled when published
+	} else if msg.Writes != nil {
+		// what another alpha committed in a partition: forget what it can have changed
+		if msg.HasNamespace {
+			resolve.NotePeerWrites(msg.Namespace, msg.Writes)
+		}
 	} else if clusterBroker, ok := broker.(*subscription.NativeClusterBroker); ok {
 		clusterBroker.PublishLocally(&msg)
 	} else {

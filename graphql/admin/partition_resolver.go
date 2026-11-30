@@ -77,7 +77,11 @@ type tokenEntry struct {
 	// count only: a person just added is let in on their next request, and one just
 	// removed is turned away on theirs, without waiting for the answer to run out.
 	doorEpoch uint64
-	doorAsked bool
+	// doorReads are the names the door's questions read, and doorCoarse a door that
+	// could not say: the answer stands until one of them (or, coarse, anything) is written.
+	doorReads  []string
+	doorCoarse bool
+	doorAsked  bool
 }
 
 // door is the membership check made before a request enters a partition.
@@ -121,7 +125,22 @@ func refusal(ws string) error {
 // that can hold a grant. Each question is a GraphQL query resolved in the
 // partition with the caller's own token, on a context the resolver does not
 // attribute again. They are asked in turn and the first record found settles it.
-func holdsAnything(ns uint64, headerName, token string, who *x.Principal) (bool, error) {
+// doorAnswer is what a partition said about a caller, and what the questions read to
+// say it: the answer stands until one of those is written.
+type doorAnswer struct {
+	in     bool
+	reads  []string
+	coarse bool
+}
+
+func holdsAnything(ns uint64, headerName, token string, who *x.Principal) (doorAnswer, error) {
+	ctx, reading := resolve.WithReadsCollector(x.WithPrincipal(x.AttachTrustedTenant(context.Background(), ns), who))
+	in, err := holdsAnythingUnder(ctx, ns, headerName, token)
+	reads, coarse := reading.Read()
+	return doorAnswer{in: in, reads: reads, coarse: coarse}, err
+}
+
+func holdsAnythingUnder(ctx context.Context, ns uint64, headerName, token string) (bool, error) {
 	gh, ok := adminServerVar.gqlServer.(*graphqlHandler)
 	if !ok {
 		return false, errors.New("no GraphQL server to ask")
@@ -147,8 +166,7 @@ func holdsAnything(ns uint64, headerName, token string, who *x.Principal) (bool,
 	for i, q := range questions {
 		// The question is asked as the caller: their token is on it, and so is who they
 		// are, or a cluster that takes no request without an identity would refuse it.
-		resp := r.Resolve(x.WithPrincipal(x.AttachTrustedTenant(context.Background(), ns), who),
-			&schema.Request{Query: q, Header: header})
+		resp := r.Resolve(ctx, &schema.Request{Query: q, Header: header})
 		if len(resp.Errors) > 0 {
 			return false, resp.Errors
 		}
@@ -443,7 +461,8 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	t.mu.RLock()
 	cached, ok := t.tokens[token]
 	t.mu.RUnlock()
-	if ok && now.Before(cached.until) && (!cached.doorAsked || cached.doorEpoch == resolve.GrantsEpoch(cached.ns)) {
+	if ok && now.Before(cached.until) && (!cached.doorAsked ||
+		!resolve.WrittenSince(cached.ns, cached.doorReads, cached.doorCoarse, cached.doorEpoch)) {
 		if cached.refused {
 			return ctx, refusal("named by the token")
 		}
@@ -492,6 +511,8 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	// it. What the partition says is believed for the door's ttl at most.
 	refused := false
 	doorAsked, doorEpoch := false, uint64(0)
+	var doorReads []string
+	doorCoarse := false
 	if door.on && ns != x.RootNamespace {
 		// read before asking: a write that lands while the question is out makes the
 		// answer one of an older count, and it is asked again
@@ -501,7 +522,9 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		answer, err, _ := door.asking.Do(token+"\x00"+strconv.FormatUint(doorEpoch, 10), func() (interface{}, error) {
 			return holdsAnything(ns, meta.GetHeader(), token, tenantPrincipal(claims))
 		})
-		in, _ := answer.(bool)
+		said, _ := answer.(doorAnswer)
+		in := said.in
+		doorReads, doorCoarse = said.reads, said.coarse
 		if err != nil {
 			return ctx, errors.Wrapf(err, "could not ask workspace %q about the caller", ws)
 		}
@@ -520,7 +543,7 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	}
 	if until.After(now) {
 		t.tokens[token] = tokenEntry{ns: ns, until: until, refused: refused, discovery: discovery,
-			doorEpoch: doorEpoch, doorAsked: doorAsked}
+			doorEpoch: doorEpoch, doorAsked: doorAsked, doorReads: doorReads, doorCoarse: doorCoarse}
 	}
 	t.mu.Unlock()
 

@@ -1,0 +1,316 @@
+{ queryWorkspaceMember(first: 25) { __typename } }
+-----
+query {
+  queryWorkspaceMember(func: uid(WorkspaceMemberRoot)) {
+    dgraph.type
+    dgraph.uid : uid
+  }
+  WorkspaceMemberRoot as var(func: uid(WorkspaceMember_1), first: 25) @filter((((uid(Group_Auth3) OR uid(Group_Auth4)) AND (type(Group) AND NOT (eq(Recordable.deleted, true)))) OR (type(Plugin) AND NOT (eq(Recordable.deleted, true))) OR (type(Tag) AND NOT (eq(Recordable.deleted, true))) OR ((uid(CompanyStatus_Auth11) OR uid(CompanyStatus_Auth12)) AND (type(CompanyStatus) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(ContactStatus_Auth15) OR uid(ContactStatus_Auth16)) AND (type(ContactStatus) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(ApplicationStatus_Auth19) OR uid(ApplicationStatus_Auth20)) AND (type(ApplicationStatus) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(CandidateStatus_Auth23) OR uid(CandidateStatus_Auth24)) AND (type(CandidateStatus) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(JobStatus_Auth27) OR uid(JobStatus_Auth28)) AND (type(JobStatus) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(PlacementStatus_Auth31) OR uid(PlacementStatus_Auth32)) AND (type(PlacementStatus) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(CompanyView_Auth35) OR uid(CompanyView_Auth36)) AND (type(CompanyView) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(DashboardView_Auth39) OR uid(DashboardView_Auth40)) AND (type(DashboardView) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(JobAdView_Auth43) OR uid(JobAdView_Auth44)) AND (type(JobAdView) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(ContactView_Auth47) OR uid(ContactView_Auth48)) AND (type(ContactView) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(ApplicationView_Auth51) OR uid(ApplicationView_Auth52)) AND (type(ApplicationView) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(CandidateView_Auth55) OR uid(CandidateView_Auth56)) AND (type(CandidateView) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(JobView_Auth59) OR uid(JobView_Auth60)) AND (type(JobView) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(PlacementView_Auth63) OR uid(PlacementView_Auth64)) AND (type(PlacementView) AND NOT (eq(Recordable.deleted, true)))) OR (uid(IAMRole_Auth67) OR uid(IAMRole_Auth68)) OR (uid(IAMBinding_Auth70) OR uid(IAMBinding_Auth71)) OR (uid(EventSubscription_Auth73) OR uid(EventSubscription_Auth74)) OR (type(User) AND NOT (eq(Recordable.deleted, true))) OR (type(BillingAccount) AND NOT (eq(Recordable.deleted, true))) OR (type(UserInvitation) AND NOT (eq(Recordable.deleted, true))) OR (type(Attachment) AND NOT (eq(Recordable.deleted, true))) OR uid(Photo_83) OR (type(DocumentTemplate) AND NOT (eq(Recordable.deleted, true))) OR (type(Note) AND NOT (eq(Recordable.deleted, true))) OR ((uid(NoteType_Auth89) OR uid(NoteType_Auth90)) AND (type(NoteType) AND NOT (eq(Recordable.deleted, true)))) OR (type(EmailOutbound) AND NOT (eq(Recordable.deleted, true))) OR (type(EmailOutboundSignatureTemplate) AND NOT (eq(Recordable.deleted, true))) OR (uid(Task_Auth97) AND (type(Task) AND NOT (eq(Recordable.deleted, true)))) OR uid(EmailOutboundEvent_99) OR (uid(JobCategory_Auth101) OR uid(JobCategory_Auth102)) OR ((uid(JobBoard_Auth104) OR uid(JobBoard_Auth105)) AND (type(JobBoard) AND NOT (eq(Recordable.deleted, true)))) OR (uid(JobAdQuota_Auth108) OR uid(JobAdQuota_Auth109)) OR (uid(UserQuota_Auth111) OR uid(UserQuota_Auth112)) OR (uid(GroupQuota_Auth114) OR uid(GroupQuota_Auth115)) OR (uid(CandidateQuota_Auth117) OR uid(CandidateQuota_Auth118)) OR (uid(ContactQuota_Auth120) OR uid(ContactQuota_Auth121)) OR (uid(CompanyQuota_Auth123) OR uid(CompanyQuota_Auth124)) OR (uid(JobQuota_Auth126) OR uid(JobQuota_Auth127)) OR (uid(ApplicationQuota_Auth129) OR uid(ApplicationQuota_Auth130)) OR (uid(EmailQuota_Auth132) OR uid(EmailQuota_Auth133)) OR (uid(PlacementQuota_Auth135) OR uid(PlacementQuota_Auth136)) OR (uid(JobBoardQuota_Auth138) OR uid(JobBoardQuota_Auth139)) OR (uid(PluginQuota_Auth141) OR uid(PluginQuota_Auth142)) OR (uid(TokenQuota_Auth144) OR uid(TokenQuota_Auth145)) OR (uid(AttachmentQuota_Auth147) OR uid(AttachmentQuota_Auth148)) OR (uid(AutomationQuota_Auth150) OR uid(AutomationQuota_Auth151)) OR (type(AdPostRecord) AND NOT (eq(Recordable.deleted, true))) OR (type(Candidate) AND NOT (eq(Recordable.deleted, true))) OR (type(Billing) AND NOT (eq(Recordable.deleted, true))) OR (type(Form) AND NOT (eq(Recordable.deleted, true))) OR ((uid(Automation_Auth161) OR uid(Automation_Auth162)) AND (type(Automation) AND NOT (eq(Recordable.deleted, true)))) OR ((uid(McpServer_Auth165) OR uid(McpServer_Auth166)) AND (type(McpServer) AND NOT (eq(Recordable.deleted, true)))) OR (uid(McpTool_Auth169_uids) AND (type(McpTool) AND NOT (eq(Recordable.deleted, true)))) OR (type(Skill) AND NOT (eq(Recordable.deleted, true))) OR ((uid(MemoryEpisode_Auth174) AND (uid(MemoryEpisode_Auth175) OR uid(MemoryEpisode_Auth176))) AND (type(MemoryEpisode) AND NOT (eq(Recordable.deleted, true)))) OR (type(Agent) AND NOT (eq(Recordable.deleted, true))) OR (uid(Conversation_Auth181) AND (type(Conversation) AND NOT (eq(Recordable.deleted, true)))) OR uid(TokenUsage_183) OR ((uid(ComplianceRule_Auth185) OR uid(ComplianceRule_Auth186)) AND (type(ComplianceRule) AND NOT (eq(Recordable.deleted, true)))) OR uid(Notification_Auth189)))
+  WorkspaceMember_1 as var(func: type(WorkspaceMember))
+  Group_2 as var(func: type(Group))
+  Group_Auth3 as var(func: uid(Group_2)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  Group_Auth4 as var(func: uid(Group_2)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  Group_Auth4_managedBy as var(func: type(Plugin)) @filter((eq(Recordable.deleted, false) OR (NOT (has(Recordable.deleted)))))
+  CompanyStatus_10 as var(func: type(CompanyStatus))
+  CompanyStatus_Auth11 as var(func: uid(CompanyStatus_10)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  CompanyStatus_Auth12 as var(func: uid(CompanyStatus_10)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  ContactStatus_14 as var(func: type(ContactStatus))
+  ContactStatus_Auth15 as var(func: uid(ContactStatus_14)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  ContactStatus_Auth16 as var(func: uid(ContactStatus_14)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  ApplicationStatus_18 as var(func: type(ApplicationStatus))
+  ApplicationStatus_Auth19 as var(func: uid(ApplicationStatus_18)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  ApplicationStatus_Auth20 as var(func: uid(ApplicationStatus_18)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  CandidateStatus_22 as var(func: type(CandidateStatus))
+  CandidateStatus_Auth23 as var(func: uid(CandidateStatus_22)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  CandidateStatus_Auth24 as var(func: uid(CandidateStatus_22)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobStatus_26 as var(func: type(JobStatus))
+  JobStatus_Auth27 as var(func: uid(JobStatus_26)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobStatus_Auth28 as var(func: uid(JobStatus_26)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  PlacementStatus_30 as var(func: type(PlacementStatus))
+  PlacementStatus_Auth31 as var(func: uid(PlacementStatus_30)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  PlacementStatus_Auth32 as var(func: uid(PlacementStatus_30)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  CompanyView_34 as var(func: type(CompanyView))
+  CompanyView_Auth35 as var(func: uid(CompanyView_34)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  CompanyView_Auth36 as var(func: uid(CompanyView_34)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  DashboardView_38 as var(func: type(DashboardView))
+  DashboardView_Auth39 as var(func: uid(DashboardView_38)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  DashboardView_Auth40 as var(func: uid(DashboardView_38)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobAdView_42 as var(func: type(JobAdView))
+  JobAdView_Auth43 as var(func: uid(JobAdView_42)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobAdView_Auth44 as var(func: uid(JobAdView_42)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  ContactView_46 as var(func: type(ContactView))
+  ContactView_Auth47 as var(func: uid(ContactView_46)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  ContactView_Auth48 as var(func: uid(ContactView_46)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  ApplicationView_50 as var(func: type(ApplicationView))
+  ApplicationView_Auth51 as var(func: uid(ApplicationView_50)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  ApplicationView_Auth52 as var(func: uid(ApplicationView_50)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  CandidateView_54 as var(func: type(CandidateView))
+  CandidateView_Auth55 as var(func: uid(CandidateView_54)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  CandidateView_Auth56 as var(func: uid(CandidateView_54)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobView_58 as var(func: type(JobView))
+  JobView_Auth59 as var(func: uid(JobView_58)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobView_Auth60 as var(func: uid(JobView_58)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  PlacementView_62 as var(func: type(PlacementView))
+  PlacementView_Auth63 as var(func: uid(PlacementView_62)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  PlacementView_Auth64 as var(func: uid(PlacementView_62)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  IAMRole_66 as var(func: type(IAMRole))
+  IAMRole_Auth67 as var(func: uid(IAMRole_66)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  IAMRole_Auth68 as var(func: uid(IAMRole_66)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  IAMBinding_69 as var(func: type(IAMBinding))
+  IAMBinding_Auth70 as var(func: uid(IAMBinding_69)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  IAMBinding_Auth71 as var(func: uid(IAMBinding_69)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  EventSubscription_72 as var(func: type(EventSubscription))
+  EventSubscription_Auth73 as var(func: uid(EventSubscription_72)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  EventSubscription_Auth74 as var(func: uid(EventSubscription_72)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  Photo_83 as var(func: type(Photo))
+  NoteType_88 as var(func: type(NoteType))
+  NoteType_Auth89 as var(func: uid(NoteType_88)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  NoteType_Auth90 as var(func: uid(NoteType_88)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  Task_96 as var(func: type(Task))
+  Task_Auth97 as var(func: uid(Task_96)) @filter((uid(Task_Auth97_ownedBy))) @cascade
+  var(func: eq(User.status, "ACTIVE")) @filter(((eq(User.userId, "<sub>")) AND type(User))) {
+    Task_Auth97_ownedBy as User.ownsResource
+  }
+  EmailOutboundEvent_99 as var(func: type(EmailOutboundEvent))
+  JobCategory_100 as var(func: type(JobCategory))
+  JobCategory_Auth101 as var(func: uid(JobCategory_100)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobCategory_Auth102 as var(func: uid(JobCategory_100)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobBoard_103 as var(func: type(JobBoard))
+  JobBoard_Auth104 as var(func: uid(JobBoard_103)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobBoard_Auth105 as var(func: uid(JobBoard_103)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobAdQuota_107 as var(func: type(JobAdQuota))
+  JobAdQuota_Auth108 as var(func: uid(JobAdQuota_107)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobAdQuota_Auth109 as var(func: uid(JobAdQuota_107)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  UserQuota_110 as var(func: type(UserQuota))
+  UserQuota_Auth111 as var(func: uid(UserQuota_110)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  UserQuota_Auth112 as var(func: uid(UserQuota_110)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  GroupQuota_113 as var(func: type(GroupQuota))
+  GroupQuota_Auth114 as var(func: uid(GroupQuota_113)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  GroupQuota_Auth115 as var(func: uid(GroupQuota_113)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  CandidateQuota_116 as var(func: type(CandidateQuota))
+  CandidateQuota_Auth117 as var(func: uid(CandidateQuota_116)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  CandidateQuota_Auth118 as var(func: uid(CandidateQuota_116)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  ContactQuota_119 as var(func: type(ContactQuota))
+  ContactQuota_Auth120 as var(func: uid(ContactQuota_119)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  ContactQuota_Auth121 as var(func: uid(ContactQuota_119)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  CompanyQuota_122 as var(func: type(CompanyQuota))
+  CompanyQuota_Auth123 as var(func: uid(CompanyQuota_122)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  CompanyQuota_Auth124 as var(func: uid(CompanyQuota_122)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobQuota_125 as var(func: type(JobQuota))
+  JobQuota_Auth126 as var(func: uid(JobQuota_125)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobQuota_Auth127 as var(func: uid(JobQuota_125)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  ApplicationQuota_128 as var(func: type(ApplicationQuota))
+  ApplicationQuota_Auth129 as var(func: uid(ApplicationQuota_128)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  ApplicationQuota_Auth130 as var(func: uid(ApplicationQuota_128)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  EmailQuota_131 as var(func: type(EmailQuota))
+  EmailQuota_Auth132 as var(func: uid(EmailQuota_131)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  EmailQuota_Auth133 as var(func: uid(EmailQuota_131)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  PlacementQuota_134 as var(func: type(PlacementQuota))
+  PlacementQuota_Auth135 as var(func: uid(PlacementQuota_134)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  PlacementQuota_Auth136 as var(func: uid(PlacementQuota_134)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  JobBoardQuota_137 as var(func: type(JobBoardQuota))
+  JobBoardQuota_Auth138 as var(func: uid(JobBoardQuota_137)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  JobBoardQuota_Auth139 as var(func: uid(JobBoardQuota_137)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  PluginQuota_140 as var(func: type(PluginQuota))
+  PluginQuota_Auth141 as var(func: uid(PluginQuota_140)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  PluginQuota_Auth142 as var(func: uid(PluginQuota_140)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  TokenQuota_143 as var(func: type(TokenQuota))
+  TokenQuota_Auth144 as var(func: uid(TokenQuota_143)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  TokenQuota_Auth145 as var(func: uid(TokenQuota_143)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  AttachmentQuota_146 as var(func: type(AttachmentQuota))
+  AttachmentQuota_Auth147 as var(func: uid(AttachmentQuota_146)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  AttachmentQuota_Auth148 as var(func: uid(AttachmentQuota_146)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  AutomationQuota_149 as var(func: type(AutomationQuota))
+  AutomationQuota_Auth150 as var(func: uid(AutomationQuota_149)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  AutomationQuota_Auth151 as var(func: uid(AutomationQuota_149)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  Automation_160 as var(func: type(Automation))
+  Automation_Auth161 as var(func: uid(Automation_160)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  Automation_Auth162 as var(func: uid(Automation_160)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  McpServer_164 as var(func: type(McpServer))
+  McpServer_Auth165 as var(func: uid(McpServer_164)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  McpServer_Auth166 as var(func: uid(McpServer_164)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  var(func: type(McpServer)) {
+    McpTool_Auth169_uids as McpServer.tools
+  }
+  MemoryEpisode_173 as var(func: type(MemoryEpisode))
+  MemoryEpisode_Auth174 as var(func: uid(MemoryEpisode_173)) @cascade {
+    MemoryEpisode.agent : MemoryEpisode.agent {
+      Agent.plugin : Agent.plugin @filter(eq(Plugin.clientId, "jobli-web"))
+    }
+  }
+  MemoryEpisode_Auth175 as var(func: uid(MemoryEpisode_173)) @filter(NOT (has(MemoryEpisode.user))) @cascade
+  MemoryEpisode_Auth176 as var(func: uid(MemoryEpisode_173)) @cascade {
+    MemoryEpisode.user : MemoryEpisode.user @filter(eq(User.userId, "<sub>"))
+  }
+  Conversation_180 as var(func: type(Conversation))
+  Conversation_Auth181 as var(func: uid(Conversation_180)) @cascade {
+    Conversation.participants : Conversation.participants @filter(NOT (eq(ConversationParticipant.deleted, true))) {
+      ConversationParticipant.user : ConversationParticipant.user @filter(eq(User.userId, "<sub>"))
+    }
+  }
+  TokenUsage_183 as var(func: type(TokenUsage))
+  ComplianceRule_184 as var(func: type(ComplianceRule))
+  ComplianceRule_Auth185 as var(func: uid(ComplianceRule_184)) @filter(NOT (has(Manageable.managedBy))) @cascade {
+    dgraph.type
+  }
+  ComplianceRule_Auth186 as var(func: uid(ComplianceRule_184)) @filter((uid_in(Manageable.managedBy, uid(Group_Auth4_managedBy)))) @cascade {
+    dgraph.type
+  }
+  Notification_188 as var(func: type(Notification))
+  Notification_Auth189 as var(func: uid(Notification_188)) @filter((uid(Notification_Auth189_recipient))) @cascade
+  var(func: eq(User.userId, "<sub>")) @filter(type(User)) {
+    Notification_Auth189_recipient as User.notifications
+  }
+}

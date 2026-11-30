@@ -101,9 +101,12 @@ type answer struct {
 	uids    []uint64
 	tooMany bool
 	until   time.Time
-	// epoch is the count of the partition's writes to what the rules read, as it was
-	// when the question was put: an answer from an earlier count is not believed.
+	// epoch is the count of the partition's writes as it was when the request that
+	// put the question began, and reads the names the question read: the answer is
+	// believed until one of them is written (partition_writes.go). reads nil is an
+	// answer that cannot say what it read, which any write ends.
 	epoch uint64
+	reads []string
 	// pending: not asked yet. The question was noted for the next read of
 	// several together (partition_grants_lookup.go); unknown is set with it.
 	pending bool
@@ -132,9 +135,6 @@ var grantsConf struct {
 	mu     sync.RWMutex
 	byText map[string]answer
 	byRule map[ruleKey]answer
-	// epochs counts, for each partition, the mutations that wrote something the rules
-	// read (forgetGrantsAfter). What was remembered before the last of them is dropped.
-	epochs sync.Map
 	// asking holds one lock per caller, so that requests that find the same
 	// answers expired wait for one read instead of each making it.
 	asking map[string]*sync.Mutex
@@ -237,6 +237,10 @@ type callerGrants struct {
 	// no rule could tell them apart.
 	caller string
 
+	// reading, when set, is told what every answer used here read (the door of a
+	// partition keeps an answer of its own by it).
+	reading *readsCollector
+
 	answers map[*schema.RuleNode]answer
 	// byText holds this request's answers by the text of the question: two rules
 	// that compile to the same question are asked once.
@@ -260,55 +264,6 @@ type callerGrants struct {
 	askingTenant bool
 }
 
-// grantsEpoch returns the count of the writes in ns that could have changed what its
-// rules say about a caller.
-// GrantsEpoch is the count, for a partition, of the mutations that wrote something the
-// schema's rules read. Anything remembered about what a caller holds there was true of
-// the count it was learned under: the door of a partition (graphql/admin) keeps its
-// answers by it, as the grants are kept here.
-func GrantsEpoch(ns uint64) uint64 { return grantsEpoch(ns) }
-
-func grantsEpoch(ns uint64) uint64 {
-	if v, ok := grantsConf.epochs.Load(ns); ok {
-		return v.(*atomic.Uint64).Load()
-	}
-	return 0
-}
-
-// forgetGrantsAfter drops what is remembered about every caller of the partition a
-// mutation ran in, when the mutation wrote something the schema's rules read: a role
-// given or taken away counts from the next request, not after the ttl. A mutation that
-// could not say what it wrote, and a delete, count as having written such a thing.
-//
-// A write that does not come through a GraphQL mutation (hand-written DQL) is not
-// seen here: what it changes counts after the ttl.
-func forgetGrantsAfter(ctx context.Context, sch schema.Schema, change *Change) {
-	// Counted whether or not grants are kept here: the door of a partition keeps its
-	// answers by the same count (GrantsEpoch), and can be on where the fast path is off.
-	if sch == nil {
-		return
-	}
-	ns, err := x.ExtractNamespace(ctx)
-	if err != nil {
-		return
-	}
-	read, all := sch.RulePredicates()
-	wrote := all || change == nil || !change.Complete
-	if !wrote {
-		for _, p := range change.Written {
-			if read[p] {
-				wrote = true
-				break
-			}
-		}
-	}
-	if !wrote {
-		return
-	}
-	v, _ := grantsConf.epochs.LoadOrStore(ns, new(atomic.Uint64))
-	v.(*atomic.Uint64).Add(1)
-}
-
 // newCallerGrants returns nil when the fast path does not apply: it is off, or
 // the request is in the root namespace.
 func newCallerGrants(ctx context.Context, claims map[string]interface{}) *callerGrants {
@@ -326,6 +281,7 @@ func newCallerGrants(ctx context.Context, claims map[string]interface{}) *caller
 	return &callerGrants{
 		ns:      ns,
 		epoch:   grantsEpoch(ns),
+		reading: readsCollectorOf(ctx),
 		claims:  claims,
 		caller:  string(caller),
 		answers: make(map[*schema.RuleNode]answer),
@@ -430,9 +386,9 @@ func (g *callerGrants) tenantRecordHolds(typ schema.Type, rn *schema.RuleNode) b
 		grantsConf.mu.RLock()
 		a, ok := grantsConf.byRule[key]
 		grantsConf.mu.RUnlock()
-		if ok && now.Before(a.until) && a.epoch == g.epoch {
+		if ok && now.Before(a.until) && g.believes(a) {
 			grantsConf.remembered.Add(1)
-			g.answers[rn] = a
+			g.answers[rn] = g.used(a)
 			return !a.unknown && a.all
 		}
 	}
@@ -882,10 +838,10 @@ func (g *callerGrants) answerFor(cur schema.Type, rule *schema.RuleNode, tenant 
 		grantsConf.mu.RLock()
 		a, ok := grantsConf.byRule[key]
 		grantsConf.mu.RUnlock()
-		if ok && now.Before(a.until) && a.epoch == g.epoch {
+		if ok && now.Before(a.until) && g.believes(a) {
 			grantsConf.remembered.Add(1)
 			g.answers[rule] = a
-			return a
+			return g.used(a)
 		}
 	}
 	if g.noting {
@@ -1061,7 +1017,7 @@ func (g *callerGrants) ask(build func() (string, bool)) answer {
 		return answer{unknown: true}
 	}
 	if a, ok := g.byText[query]; ok {
-		return a
+		return g.used(a)
 	}
 	key := fmt.Sprintf("%d\x00%s", g.ns, query)
 	now := time.Now()
@@ -1069,10 +1025,10 @@ func (g *callerGrants) ask(build func() (string, bool)) answer {
 		grantsConf.mu.RLock()
 		a, ok := grantsConf.byText[key]
 		grantsConf.mu.RUnlock()
-		if ok && now.Before(a.until) && a.epoch == g.epoch {
+		if ok && now.Before(a.until) && g.believes(a) {
 			grantsConf.remembered.Add(1)
 			g.byText[query] = a
-			return a
+			return g.used(a)
 		}
 	}
 
@@ -1090,9 +1046,11 @@ func (g *callerGrants) ask(build func() (string, bool)) answer {
 		return answer{unknown: true}
 	}
 	a := v.(answer)
+	a.reads = readsOf(query)
 	glog.V(2).Infof("partition grants: asked namespace %d in %s (%d bytes of question, shared %v): all pass %v, none pass %v, %d pass",
 		g.ns, time.Since(began).Round(time.Millisecond), len(query), shared, a.all, a.none, len(a.uids))
 	g.byText[query] = a
+	g.used(a)
 	if grantsConf.ttl > 0 {
 		a.until, a.epoch = now.Add(grantsConf.ttl), g.epoch
 		grantsConf.mu.Lock()
@@ -1180,4 +1138,21 @@ func answerOf(all, held, passed []row, isCounted bool) (answer, error) {
 	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
 	a.uids = uids
 	return a, nil
+}
+
+// believes reports whether a remembered answer still stands: nothing it read has
+// been written since the request that asked it began.
+func (g *callerGrants) believes(a answer) bool {
+	if a.reads == nil {
+		return a.epoch == g.epoch
+	}
+	return !writtenSince(g.ns, a.reads, a.epoch)
+}
+
+// used notes, for whoever is gathering it, what an answer this request relies on read.
+func (g *callerGrants) used(a answer) answer {
+	if g.reading != nil {
+		g.reading.add(a.reads, a.reads != nil)
+	}
+	return a
 }

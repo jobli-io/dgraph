@@ -47,6 +47,7 @@ import probe_phase1_writes as W
 import probe_subscriptions as S
 import probe_target_lambda as T
 import spike_lambda as L
+import spike_rs256 as RS256
 
 GATEWAY_PORT = 8790 + 10 * P.SLOT
 SESSIONS = {}                 # opaque key -> {"sub", "email", "azp"}
@@ -54,6 +55,8 @@ REFRESH = {}                  # refresh token -> the same
 
 
 def sign(claims):
+    if RS256.on():
+        return RS256.sign(claims)
     signing = P.b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()) + "." + P.b64(json.dumps(claims).encode())
     return signing + "." + P.b64(hmac.new(P.SECRET.encode(), signing.encode(), hashlib.sha256).digest())
 
@@ -122,6 +125,19 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         self.cors()
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_GET(self):
+        # the public keys the tokens are signed under, where they are (spike_rs256.py)
+        if RS256.on() and self.path.split("?")[0] == RS256.JWKS_PATH:
+            body = RS256.jwks()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "public, max-age=300")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.answer(404, {"error": "the stand-in gateway serves /oauth/token and /graphql"})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
