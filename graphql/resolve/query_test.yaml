@@ -2993,6 +2993,66 @@
       }
     }
 
+- name: field of an interface type - memberTypes holds the field to the types it names
+  gqlquery: |-
+    query {
+      queryZoo {
+        animals(filter: { memberTypes: [Dog, Parrot], category: { eq: Mammal } }) {
+          id
+        }
+      }
+    }
+  dgquery: |-
+    query {
+      queryZoo(func: type(Zoo)) {
+        Zoo.animals : Zoo.animals @filter(((type(Dog) OR type(Parrot)) AND eq(Animal.category, "Mammal"))) {
+          dgraph.type
+          Animal.id : uid
+        }
+        dgraph.uid : uid
+      }
+    }
+
+- name: field of an interface type - one type named and nothing else asked
+  gqlquery: |-
+    query {
+      queryZoo {
+        animals(filter: { memberTypes: [Cheetah] }) {
+          id
+        }
+      }
+    }
+  dgquery: |-
+    query {
+      queryZoo(func: type(Zoo)) {
+        Zoo.animals : Zoo.animals @filter(type(Cheetah)) {
+          dgraph.type
+          Animal.id : uid
+        }
+        dgraph.uid : uid
+      }
+    }
+
+- name: field of an interface type - memberTypes is an empty list
+  gqlquery: |-
+    query {
+      queryZoo {
+        animals(filter: { memberTypes: [] }) {
+          id
+        }
+      }
+    }
+  dgquery: |-
+    query {
+      queryZoo(func: type(Zoo)) {
+        Zoo.animals : Zoo.animals @filter(uid(0x0)) {
+          dgraph.type
+          Animal.id : uid
+        }
+        dgraph.uid : uid
+      }
+    }
+
 - name: query union field - memberTypes is empty list
   gqlquery: |-
     query {

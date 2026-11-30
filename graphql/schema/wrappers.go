@@ -2292,6 +2292,23 @@ func (q *query) SetArgTo(arg string, val interface{}) {
 	(*field)(q).SetArgTo(arg, val)
 }
 
+// AsUnresolved returns q as a query that has not been resolved yet. A query computes
+// its arguments once and keeps them, and the rewriter writes into what is kept (it takes
+// the IDs and the memberTypes out of a filter as it uses them). So a query object is good
+// for one resolution: resolved a second time it has lost part of its filter, and resolved
+// twice at once the two writers meet in one map. A request that is answered from several
+// namespaces resolves the same query in each, and gives each its own copy with this.
+func AsUnresolved(q Query) Query {
+	orig, ok := q.(*query)
+	if !ok {
+		return q
+	}
+	fresh := *orig
+	fresh.arguments = nil
+	fresh.hasCustomHTTPChild = nil
+	return &fresh
+}
+
 func (q *query) Arguments() map[string]interface{} {
 	return (*field)(q).Arguments()
 }

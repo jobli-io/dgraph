@@ -121,7 +121,8 @@ func (dr *declaredDiscoveryResolver) Resolve(ctx context.Context, q schema.Query
 		go func(i int, at uint64) {
 			defer func() { <-slots; wg.Done() }()
 			in := context.WithValue(x.AttachNamespace(x.AttachDiscovery(ctx, false), at), declaredReadKey{}, true)
-			answers[i] = dr.inner.Resolve(in, declared)
+			// each place its own copy: resolving writes into the query's arguments
+			answers[i] = dr.inner.Resolve(in, schema.AsUnresolved(declared))
 		}(i, at)
 	}
 	wg.Wait()

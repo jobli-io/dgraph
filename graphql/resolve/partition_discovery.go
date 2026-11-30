@@ -254,7 +254,9 @@ func (r *RequestResolver) resolveAcross(ctx context.Context, q schema.Query) *Re
 			defer wg.Done()
 			// inside a partition the request is a request of that partition
 			in := x.AttachNamespace(x.AttachDiscovery(ctx, false), ns)
-			answers[i] = r.resolvers.queryResolverFor(q).Resolve(withTenantRules(in, r.schema, q, nil), q)
+			// each place its own copy: resolving writes into the query's arguments
+			own := schema.AsUnresolved(q)
+			answers[i] = r.resolvers.queryResolverFor(own).Resolve(withTenantRules(in, r.schema, own, nil), own)
 		}(i, ns)
 	}
 	wg.Wait()

@@ -143,3 +143,42 @@ func TestADeclaredQuerysErrorsAreThoseOfWhatTheCallerSelected(t *testing.T) {
 	require.NoError(t, errorsOfSelected(x.GqlErrorList{
 		{Message: "bad title", Path: []interface{}{"queryWorkspace", 0, "title"}}}, q, rows))
 }
+
+func TestAQueryResolvedInSeveralNamespacesIsCopiedForEach(t *testing.T) {
+	// The rewriter takes what it uses out of a query's filter, and a query keeps its
+	// arguments once it has worked them out. Resolved as it is in a second namespace,
+	// a query has lost its IDs; resolved in two at once, the two writers meet in one map
+	// (the alpha stopped with "concurrent map writes"). Each namespace gets a copy.
+	sch := test.LoadSchemaFromString(t, discoverySchema)
+	for name, req := range map[string]*schema.Request{
+		"no variables": {Query: `{ queryMember(filter: { id: ["0x1"], email: { eq: "a@x.test" } }) { email } }`},
+		"variables": {Query: `query($f: MemberFilter) { queryMember(filter: $f) { email } }`,
+			Variables: map[string]interface{}{"f": map[string]interface{}{"id": []interface{}{"0x1"}}}},
+	} {
+		op, err := sch.Operation(req)
+		require.NoError(t, err, name)
+		q := op.Queries()[0]
+
+		first := schema.AsUnresolved(q)
+		filter := first.ArgValue("filter").(map[string]interface{})
+		require.Contains(t, filter, "id", name)
+		delete(filter, "id") // what resolving does
+
+		second := schema.AsUnresolved(q)
+		again := second.ArgValue("filter").(map[string]interface{})
+		require.Contains(t, again, "id", "%s: the next namespace is asked for the same records", name)
+		require.NotContains(t, first.ArgValue("filter"), "id", "%s: a copy keeps what was done to it", name)
+
+		done := make(chan struct{})
+		for i := 0; i < 8; i++ {
+			go func() {
+				own := schema.AsUnresolved(q)
+				delete(own.ArgValue("filter").(map[string]interface{}), "id")
+				done <- struct{}{}
+			}()
+		}
+		for i := 0; i < 8; i++ {
+			<-done
+		}
+	}
+}

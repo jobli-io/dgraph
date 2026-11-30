@@ -2220,3 +2220,46 @@ type SettingsForm {
 	})
 	assert.Equal(t, Uncertain, evalRes, "SettingsForm auth must evaluate to Uncertain for valid azp/ws")
 }
+
+// A type that skips its cascades (@cascadeAuthPolicy(skip: true)) is held to its own rule
+// alone, and hands on that rule alone to a record that follows it. It used to hand on its
+// own rule AND its cascades': a record following it was then held to more than the type it
+// follows (in Jobli a chat's participants and messages were shown only to the workspace's
+// owner once the chat itself stopped taking the workspace's rule).
+func TestCascadeAuth_ASkippingTypeHandsOnItsOwnRuleOnly(t *testing.T) {
+	const input = `
+type Workspace @auth(query: { rule: """query { queryWorkspace { __typename } }""" }) {
+  name: String
+  chats: [Chat] @hasInverse(field: inWorkspace)
+}
+
+type Chat @cascadeAuthPolicy(skip: true) @auth(query: { rule: """query { queryChat { __typename } }""" }) {
+  subject: String
+  inWorkspace: Workspace @cascadeAuth()
+  lines: [Line] @hasInverse(field: chat)
+}
+
+type Line {
+  body: String
+  chat: Chat @cascadeAuth()
+}
+`
+	s := buildSchema(t, input)
+	logAuthRules(t, s, "Chat")
+	logAuthRules(t, s, "Line")
+
+	chat := s.authRules["Chat"]
+	require.NotNil(t, chat)
+	require.NotNil(t, chat.Rules)
+	assert.Equal(t, 1, countLeaves(chat.Rules.Query), "the chat is held to its own rule")
+	assert.Empty(t, collectCascadeInversePreds(chat.Rules.Query), "and to no cascade")
+
+	line := s.authRules["Line"]
+	require.NotNil(t, line)
+	require.NotNil(t, line.Rules)
+	require.NotNil(t, line.Rules.Query, "a line follows its chat")
+	assert.Equal(t, 1, countLeaves(line.Rules.Query), "a line takes the chat's own rule and nothing of the workspace's")
+	for pred := range collectCascadeInversePreds(line.Rules.Query) {
+		assert.NotEqual(t, "inWorkspace", pred, "the chat's cascade to the workspace is not handed on")
+	}
+}

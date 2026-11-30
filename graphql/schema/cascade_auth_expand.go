@@ -640,6 +640,13 @@ func buildCascadeRule(
 	nextOuterChildTypeName := computeNextOuterChildTypeName(edge, outerChildTypeName, immediateChildTypeName, incomingEdges, visited, sch)
 
 	parentEdges := incomingEdges[edge.parentTypeName]
+	if authorityPolicy.Skip {
+		// @cascadeAuthPolicy(skip: true): the authority takes no rule from its own
+		// cascades, so what it hands on is its own rule. Without this a record that
+		// follows such a type took the type's rule AND its cascades', which the type
+		// itself is not held to.
+		parentEdges = nil
+	}
 	var parentCascadeRules []*RuleNode
 	for _, parentEdge := range parentEdges {
 		// immediateChildTypeName for the recursive call = edge.parentTypeName:
@@ -1366,6 +1373,10 @@ func interfaceImplementorAuthRules(
 
 		nextOuterChild := computeNextOuterChildTypeName(implEdge, outerChildTypeName, immediateChildTypeName, incomingEdges, visited, sch)
 		parentEdges := incomingEdges[typ.Name]
+		if authorityPolicy.Skip {
+			// as above: an implementor that skips its cascades hands on its own rule
+			parentEdges = nil
+		}
 		var parentCascadeRules []*RuleNode
 		for _, parentEdge := range parentEdges {
 			gpRule, err := buildCascadeRule(

@@ -4021,6 +4021,8 @@ func addFilter(q *dql.GraphQuery,
 		delete(filter, idName)
 	}
 
+	// set when the filter of a field of an interface type names the implementing types it wants
+	var memberTypes *dql.FilterTree
 	if typ.IsUnion() {
 		if filter, varq, includeField := buildUnionFilter(typ, filter, auth, queryName); includeField {
 			q.Filter = filter
@@ -4069,11 +4071,24 @@ func addFilter(q *dql.GraphQuery,
 								q.Func.Args = args
 							}
 						}
+					} else if q.Func == nil {
+						// A field, not a root: there is no func: type(...) to scope, so the
+						// edge is followed to records of the named types only. Without this
+						// the list was taken out of the filter and nothing held the field to
+						// it: a rule that names the types it is about selected every type.
+						memberTypes = memberTypesFilter(names)
 					}
 				}
 			}
 		}
 		q.Filter, varQry = buildFilter(typ, filter, auth, queryName)
+		if memberTypes != nil {
+			if q.Filter == nil {
+				q.Filter = memberTypes
+			} else {
+				q.Filter = &dql.FilterTree{Op: "and", Child: []*dql.FilterTree{memberTypes, q.Filter}}
+			}
+		}
 	}
 	if filterAtRoot {
 		addTypeFilter(q, typ)
@@ -4878,6 +4893,25 @@ func buildMultiPolygon(multipolygon map[string]interface{}, buf *bytes.Buffer) {
 		comma = ","
 	}
 	x.Check2(buf.WriteString("]"))
+}
+
+// memberTypesFilter is the filter that holds a field of an interface type to the
+// implementing types a memberTypes list names: type(A) OR type(B) ... An empty list
+// matches nothing, as it does at a root.
+func memberTypesFilter(names []interface{}) *dql.FilterTree {
+	ft := &dql.FilterTree{Op: "or"}
+	for _, n := range names {
+		if s, ok := n.(string); ok && s != "" {
+			ft.Child = append(ft.Child, &dql.FilterTree{Func: buildTypeFunc(s)})
+		}
+	}
+	switch len(ft.Child) {
+	case 0:
+		return &dql.FilterTree{Func: &dql.Function{Name: "uid", UID: []uint64{0}}}
+	case 1:
+		return ft.Child[0]
+	}
+	return ft
 }
 
 func buildUnionFilter(typ schema.Type,
