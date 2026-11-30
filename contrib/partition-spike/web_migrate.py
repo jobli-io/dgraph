@@ -14,17 +14,21 @@ proof_real.stage_extract moved the first, for every workspace at once:
            control-plane records are then taken out of it (catalogue.strip_partition)
   dangling the edges to records with no type (what is left of removed records) are taken
            out of every partition, where today's rules hide such a record
+  signin   a client that people sign in through (the web app) is not an app of a
+           workspace: where it is installed as one, the bindings it holds are removed and
+           its plugin record is left uninstalled, in every partition
   anchors  the workspaces and users are removed from the root namespace: nothing there
            names a person any more, so nobody is found there and no rule passes there
   clean    every other migrated record is removed from the root namespace, which is left
            holding the control plane (apps, manifests, accounts and their photos)
 
-The playground must be stopped (web_stack.py up) while this runs, but for `dangling`,
-which can also be run on it as it stands (--live).
+The playground must be stopped (web_stack.py up) while this runs, but for `dangling`
+and `signin`, which can also be run on it as it stands (--live).
 
   python3 web_migrate.py                  # all stages, in order; a stage already done is skipped
   python3 web_migrate.py load anchors     # only these
   python3 web_migrate.py dangling --live  # on the running playground, through tokens
+  python3 web_migrate.py signin --live    # the same, for the sign-in clients' installs
 """
 import concurrent.futures
 import glob
@@ -370,6 +374,79 @@ def stage_dangling(c, live=False):
     keep_state(dangling=not failed)
 
 
+# Clients that people sign in through. A binding held by an app counts for a request made
+# through that app, so one of these installed in a workspace with bindings gave every
+# person signed in through it, member or not, what the bindings allow there (design doc
+# 12.38: 1,626 candidates of one dev workspace read by a made-up person). The rules no
+# longer let a binding count for a person who is not an active user of the workspace; this
+# takes the installs themselves out, which were never meant to be there.
+SIGNIN_CLIENTS = ["jobli-web"]
+
+
+def stage_signin(c, live=False):
+    """In every partition: the bindings held by a sign-in client's plugin record are removed
+    (the binding, and the edges to it from the plugin, its role, its resource and the
+    workspace), and the plugin record is left as an uninstall leaves it (deleted,
+    UNINSTALLED). A record already uninstalled keeps its state and loses its bindings."""
+    start = time.time()
+    clients = ", ".join(json.dumps(x) for x in SIGNIN_CLIENTS)
+    query = """{
+      P as var(func: eq(Plugin.clientId, %s)) @filter(type(Plugin))
+      p(func: uid(P)) { uid st: Plugin.lifecycleState del: Recordable.deleted }
+      b(func: type(IAMBinding)) @filter(uid_in(IAMBinding.forAppMember, uid(P))) {
+        uid
+        app: IAMBinding.forAppMember { uid }
+        role: IAMBinding.forRole { uid }
+        res: IAMBinding.forResource { uid }
+        ws: WorkspaceMember.inWorkspace { uid }
+      }
+    }""" % clients
+    if live:
+        c.login_acl(ns=0)
+    entries = [e for e in c.registry() if e.get("name")]
+    plugins = bindings = touched = 0
+    failed = []
+    many = lambda v: v if isinstance(v, list) else [v] if v else []
+    for e in sorted(entries, key=lambda e: e["id"]):
+        ns = e["id"]
+        if live:
+            c.login_acl(ns=ns)
+        d = (c.dql(query, None if live else ns).get("data") or {})
+        ps, bs = d.get("p") or [], d.get("b") or []
+        if not ps:
+            continue
+        gone, kept = [], []
+        for b in bs:
+            u = b["uid"]
+            gone.append("<%s> * * ." % u)
+            for pred, key in (("Plugin.hasIAMBinding", "app"), ("IAMRole.hasBinding", "role"),
+                              ("IAMResource.hasIAMBinding", "res"), ("Workspace.hasIAMRoleBinding", "ws")):
+                for other in many(b.get(key)):
+                    gone.append("<%s> <%s> <%s> ." % (other["uid"], pred, u))
+        for pl in ps:
+            if not pl.get("del") or pl.get("st") != "UNINSTALLED":
+                kept.append('<%s> <Recordable.deleted> "true"^^<xs:boolean> .' % pl["uid"])
+                kept.append('<%s> <Plugin.lifecycleState> "UNINSTALLED" .' % pl["uid"])
+        for body, delete in ((gone, True), (kept, False)):
+            if not body:
+                continue
+            raw = "\n".join(body).encode()
+            if live:
+                r = c.post("/mutate?commitNow=true", (b"{ delete {\n" if delete else b"{ set {\n") + raw + b"\n} }", None, "application/rdf")
+                err = (r.get("errors") or [{}])[0].get("message", "")[:200] if r.get("errors") else None
+            else:
+                err = send(c, ns, raw, delete=delete)
+            if err:
+                failed.append((e.get("name"), err))
+        plugins, bindings, touched = plugins + len(ps), bindings + len(bs), touched + 1
+    if live:
+        c.login_acl(ns=0)
+    print("signin: %d plugin records of %s in %d workspaces left uninstalled, %d bindings removed, in %.0f s%s" % (
+        plugins, "/".join(SIGNIN_CLIENTS), touched, bindings, time.time() - start,
+        "; FAILED: %s" % failed[:3] if failed else ""), flush=True)
+    keep_state(signin=not failed)
+
+
 def remove(c, uids, label):
     start = time.time()
     chunks = [b"\n".join(b"<0x%s> * * ." % u.encode() for u in uids[i:i + 1000]) for i in range(0, len(uids), 1000)]
@@ -400,16 +477,17 @@ def stage_clean(c):
 
 
 STAGES = [("export", stage_export), ("split", stage_split), ("load", stage_load), ("dangling", stage_dangling),
-          ("anchors", stage_anchors), ("clean", stage_clean)]
+          ("signin", stage_signin), ("anchors", stage_anchors), ("clean", stage_clean)]
 
 
 def main():
     live = "--live" in sys.argv
     asked = [a for a in sys.argv[1:] if a != "--live"]
     if live:
-        if asked != ["dangling"]:
-            raise SystemExit("--live is for `dangling` alone")
-        return stage_dangling(Cluster(NAME, 700, flags=P.HEADER_MODE, fresh=False), live=True)
+        on = {"dangling": stage_dangling, "signin": stage_signin}
+        if len(asked) != 1 or asked[0] not in on:
+            raise SystemExit("--live is for `dangling` or `signin`, one at a time")
+        return on[asked[0]](Cluster(NAME, 700, flags=P.HEADER_MODE, fresh=False), live=True)
     unknown = [a for a in asked if a not in dict(STAGES)]
     if unknown:
         raise SystemExit(__doc__)
