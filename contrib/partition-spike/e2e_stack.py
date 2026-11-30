@@ -477,6 +477,74 @@ def automation_rules(gateway):
     return out
 
 
+def audit_rules(gateway):
+    """Who lists the audit records across records, and who reads them under a record
+    (SPIKE_AUDIT=1, after the front end's flow): the owner, then the member it leaves, with
+    no role, with a reading role on one group only, and with one on the workspace."""
+    def ask(key, document, variables=None, workspace="test"):
+        req = urllib.request.Request(gateway + "/graphql", method="POST", data=json.dumps(
+            {"query": document, "variables": variables or {}}).encode(), headers={
+                "Content-Type": "application/json", "Authorization": "Bearer " + key, "Jobli-Workspace": workspace})
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=120))
+        except urllib.error.HTTPError as e:
+            return {}, "http %s %s" % (e.code, e.read()[:120])
+        return (r.get("data") or {}), "; ".join(e.get("message", "")[:150] for e in r.get("errors") or [])
+
+    out = collections.OrderedDict()
+    owner, member = "test@gorillajobs.app", "discovery-probe@gorillajobs.app"
+    ok = gateway_token(gateway, owner)
+    d, err = ask(ok, "{ queryWorkspace { id } queryUser { id email } queryGroup { id name } }")
+    users = {u["email"]: u["id"] for u in d.get("queryUser") or [] if u}
+    ws_id = (d.get("queryWorkspace") or [{}])[0].get("id")
+    group = (d.get("queryGroup") or [{}])[0].get("id")
+    if member not in users or not group:
+        return {"nothing to try with": err or json.dumps(d)[:200]}
+    d, err = ask(ok, 'mutation($g: ID!) { addCandidate(input: [{ firstName: "Audit", lastName: "Probe", email: "audit-probe@example.com", inGroup: [{ id: $g }] }]) { candidate { id } } }', {"g": group})
+    cand = ((d.get("addCandidate") or {}).get("candidate") or [{}])[0].get("id")
+    out["the owner makes a candidate"] = err or ("made" if cand else json.dumps(d))
+    if not cand:
+        return out
+    d, err = ask(ok, 'mutation($id: [ID!]) { updateCandidate(input: { filter: { id: $id }, set: { lastName: "Probed" } }) { numUids } }', {"id": [cand]})
+    out["... and changes it"] = err or json.dumps(d.get("updateCandidate"))
+
+    def sees(key):
+        got = collections.OrderedDict()
+        d, err = ask(key, "{ queryUpdateRecord(first: 500) { id setPatch } queryCreateRecord(first: 500) { id } }")
+        got["lists across records"] = (err[:90] + " | " if err else "") + "%d update records, %d create records" % (
+            len(d.get("queryUpdateRecord") or []), len(d.get("queryCreateRecord") or []))
+        d, err = ask(key, "query($id: ID!) { getCandidate(id: $id) { lastName hasCreateRecord { id setPatch } hasUpdateRecord { id setPatch } } }", {"id": cand})
+        c = d.get("getCandidate")
+        got["under the candidate"] = (err[:90] + " | " if err else "") + ("the candidate is not shown" if not c else "its create record %s, %d update records" % (
+            "shown" if c.get("hasCreateRecord") else "not shown", len(c.get("hasUpdateRecord") or [])))
+        return json.dumps(got)
+
+    def grant(name, permissions, on):
+        d, err = ask(ok, "mutation($i: [AddIAMRoleInput!]!) { addIAMRole(input: $i) { iAMRole { id } } }", {"i": [{"name": name, "permission": permissions}]})
+        role = ((d.get("addIAMRole") or {}).get("iAMRole") or [{}])[0].get("id")
+        d2, err2 = ask(ok, "mutation($i: [AddIAMBindingInput!]!) { addIAMBinding(input: $i) { iAMBinding { id } } }",
+                       {"i": [{"forResource": {"id": on}, "forUserMember": [{"id": users[member]}], "forRole": [{"id": role}]}]})
+        binding = ((d2.get("addIAMBinding") or {}).get("iAMBinding") or [{}])[0].get("id")
+        time.sleep(6)                                    # what is remembered of the member's grants runs out
+        return binding, err or err2
+
+    def revoke(binding):
+        ask(ok, "mutation($id: [ID!]) { deleteIAMBinding(filter: { id: $id }) { numUids } }", {"id": [binding]})
+        time.sleep(6)
+
+    out["the owner"] = sees(ok)
+    out["a member with no role"] = sees(gateway_token(gateway, member))
+    binding, err = grant("reads-in-one-group", ["READ"], group)
+    out["the member with a reading role on the candidate's group only"] = err or sees(gateway_token(gateway, member))
+    revoke(binding)
+    binding, err = grant("reads-the-workspace", ["READ"], ws_id)
+    out["the member with a reading role on the workspace"] = err or sees(gateway_token(gateway, member))
+    revoke(binding)
+    binding, err = grant("updates-candidates-everywhere", ["UPDATE_CANDIDATE"], ws_id)
+    out["the member with a narrower role on the workspace (updates candidates)"] = err or sees(gateway_token(gateway, member))
+    return out
+
+
 def suite_env():
     """The environment the suite runs in. In a real run it opens its own ngrok tunnel for
     the webhooks it listens for, with the token graph/.env holds (read here, not shown)."""
@@ -542,6 +610,12 @@ def run(arm, extra):
                     print("  automation rules: %s: %s" % (k, v[:900]), flush=True)
             except Exception as e:
                 print("  automation rules: the requests could not be made: %r" % e, flush=True)
+        if os.environ.get("SPIKE_AUDIT") and not REAL:
+            try:
+                for k, v in audit_rules(s.gateway).items():
+                    print("  audit records: %s: %s" % (k, v[:900]), flush=True)
+            except Exception as e:
+                print("  audit records: the requests could not be made: %r" % e, flush=True)
         why = {}
         for name, action in results.items():
             if action == "fail":
