@@ -4093,45 +4093,21 @@ func addOrder(q *dql.GraphQuery, field schema.Field) {
 }
 
 // pageLimits are the page sizes of a deployment: the one a list is given when a query
-// asks for none, and the largest a query may ask for. Zero is no limit. A caller's
-// token can carry its own, in the claims named here: whoever signs the tokens (the
-// gateway, from the caller's tier) then says what each caller gets, and a tier that is
-// not to be limited carries 0. A token without the claim gets the deployment's.
+// asks for none, and the largest a query may ask for. Zero is no limit. They are the
+// same for every caller: who may ask for how much is the gateway's to decide, from the
+// query's estimated size and the caller's tier, not this layer's.
 var pageLimits struct {
 	defaultFirst, maxFirst int64
-	defaultClaim, maxClaim string
 }
 
 // SetPageLimits sets the page sizes (see pageLimits). They apply to the lists of a
 // query a caller sends: at its top and under its records. They do not apply to a rule's
 // own query, to the query a mutation reads its result with, to a query the schema
 // declares for a caller with no tenant, or to a request one of the deployment's own
-// services makes under its own identity (which reads lists to act on all of them).
-func SetPageLimits(defaultFirst, maxFirst int, defaultClaim, maxClaim string) {
+// services makes under its own identity (which does not come through the gateway, and
+// reads lists to act on all of them).
+func SetPageLimits(defaultFirst, maxFirst int) {
 	pageLimits.defaultFirst, pageLimits.maxFirst = int64(defaultFirst), int64(maxFirst)
-	pageLimits.defaultClaim, pageLimits.maxClaim = strings.TrimSpace(defaultClaim), strings.TrimSpace(maxClaim)
-}
-
-// pageSizeClaim reads a page size from a claim of the token: a whole number, 0 or more.
-func pageSizeClaim(claims map[string]interface{}, name string) (int64, bool) {
-	if name == "" {
-		return 0, false
-	}
-	switch v := claims[name].(type) {
-	case float64:
-		if v >= 0 && v == float64(int64(v)) {
-			return int64(v), true
-		}
-	case int64:
-		return v, v >= 0
-	case int:
-		return int64(v), v >= 0
-	case json.Number:
-		if n, err := v.Int64(); err == nil && n >= 0 {
-			return n, true
-		}
-	}
-	return 0, false
 }
 
 // pageSizes returns the page sizes that apply to the query this rewriter is for:
@@ -4141,12 +4117,6 @@ func (authRw *authRewriter) pageSizes() (def, max int64) {
 		return 0, 0
 	}
 	def, max = pageLimits.defaultFirst, pageLimits.maxFirst
-	if n, ok := pageSizeClaim(authRw.authVariables, pageLimits.defaultClaim); ok {
-		def = n
-	}
-	if n, ok := pageSizeClaim(authRw.authVariables, pageLimits.maxClaim); ok {
-		max = n
-	}
 	if max > 0 && def > max {
 		def = max
 	}
