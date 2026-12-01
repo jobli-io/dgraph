@@ -156,7 +156,9 @@ def main():
     bundle = L.build()
     # the proof cluster's ports: what the copy holds was written for them
     # SPIKE_DEBUG=1: the alpha answers ?debug=true with the DQL a request compiled to
-    args, identity = P.ALPHA_ARGS + ["--graphql", P.LAMBDA + ("; debug=true" if os.environ.get("SPIKE_DEBUG") else "")], None
+    # SPIKE_SHARE_COUNT=1: a list and the count of the same records are answered by one query
+    args, identity = P.ALPHA_ARGS + ["--graphql", P.LAMBDA + ("; debug=true" if os.environ.get("SPIKE_DEBUG") else "")
+                                     + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")], None
     if CLOSED:
         secret, _ = kept("acl-secret", lambda: secrets.token_hex(16))
         identity = (SERVICE, kept("acl-%s" % SERVICE, lambda: secrets.token_hex(12))[1])

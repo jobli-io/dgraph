@@ -178,6 +178,12 @@ func (de *dgraphExecutor) Execute(ctx context.Context, req *dgoapi.Request, fiel
 	return de.dg.Execute(ctx, req, field)
 }
 
+// ExecuteFields runs one query that answers several fields of a request (shared_count.go).
+func (de *dgraphExecutor) ExecuteFields(ctx context.Context, req *dgoapi.Request, fields []schema.Field) (
+	*dgoapi.Response, error) {
+	return de.dg.ExecuteFields(ctx, req, fields)
+}
+
 func (de *dgraphExecutor) CommitOrAbort(ctx context.Context,
 	tc *dgoapi.TxnContext) (*dgoapi.TxnContext, error) {
 	return de.dg.CommitOrAbort(ctx, tc)
@@ -553,33 +559,69 @@ func (r *RequestResolver) Resolve(ctx context.Context, gqlReq *schema.Request) (
 		// an error in one query, doesn't affect the others.
 
 		var wg sync.WaitGroup
-		allResolved := make([]*Resolved, len(op.Queries()))
+		queries := op.Queries()
+		allResolved := make([]*Resolved, len(queries))
 
-		for i, q := range op.Queries() {
+		resolveOne := func(q schema.Query, storeAt int) {
+			defer wg.Done()
+			defer api.PanicHandler(
+				func(err error) {
+					allResolved[storeAt] = &Resolved{
+						Data:  nil,
+						Field: q,
+						Err:   err,
+					}
+				}, gqlReq.Query)
+			if discovering(ctx, q) {
+				// no tenant is named: the query is run in the tenants the caller is found in
+				allResolved[storeAt] = r.resolveAcross(ctx, q)
+				return
+			}
+			if err := undeclaredDiscovery(ctx, q); err != nil {
+				allResolved[storeAt] = EmptyResult(q, err)
+				return
+			}
+			qctx := withTenantRules(ctx, r.schema, q, nil)
+			allResolved[storeAt] = r.resolvers.queryResolverFor(q).Resolve(planeContext(qctx, q.ConstructedFor()), q)
+		}
+
+		// A list and the count of the same records are answered by one query where
+		// they can be (shared_count.go), and each on its own where they cannot.
+		pairs := countPairs(ctx, queries)
+		paired := make(map[int]bool, len(pairs))
+		for _, ci := range pairs {
+			paired[ci] = true
+		}
+		resolvePair := func(list schema.Query, li int, count schema.Query, ci int) {
+			joined := false
+			func() {
+				defer api.PanicHandler(func(err error) {
+					glog.Errorf("a list and its count could not be answered together: %v", err)
+				}, gqlReq.Query)
+				var lres, cres *Resolved
+				if lres, cres, joined = r.resolveListAndCount(ctx, list, count, ci < li); joined {
+					allResolved[li], allResolved[ci] = lres, cres
+				}
+			}()
+			if joined && allResolved[li] != nil && allResolved[ci] != nil {
+				wg.Done()
+				return
+			}
 			wg.Add(1)
+			go resolveOne(count, ci)
+			resolveOne(list, li)
+		}
 
-			go func(q schema.Query, storeAt int) {
-				defer wg.Done()
-				defer api.PanicHandler(
-					func(err error) {
-						allResolved[storeAt] = &Resolved{
-							Data:  nil,
-							Field: q,
-							Err:   err,
-						}
-					}, gqlReq.Query)
-				if discovering(ctx, q) {
-					// no tenant is named: the query is run in the tenants the caller is found in
-					allResolved[storeAt] = r.resolveAcross(ctx, q)
-					return
-				}
-				if err := undeclaredDiscovery(ctx, q); err != nil {
-					allResolved[storeAt] = EmptyResult(q, err)
-					return
-				}
-				qctx := withTenantRules(ctx, r.schema, q, nil)
-				allResolved[storeAt] = r.resolvers.queryResolverFor(q).Resolve(planeContext(qctx, q.ConstructedFor()), q)
-			}(q, i)
+		for i, q := range queries {
+			if paired[i] {
+				continue
+			}
+			wg.Add(1)
+			if ci, ok := pairs[i]; ok {
+				go resolvePair(q, i, queries[ci], ci)
+				continue
+			}
+			go resolveOne(q, i)
 		}
 		wg.Wait()
 

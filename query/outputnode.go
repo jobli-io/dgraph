@@ -39,6 +39,18 @@ import (
 // ToJson converts the list of subgraph into a JSON response by calling toFastJSON.
 func ToJson(ctx context.Context, l *Latency, sgl []*SubGraph, field gqlSchema.Field) ([]byte,
 	error) {
+	if field == nil {
+		return ToJsonFields(ctx, l, sgl, nil)
+	}
+	return ToJsonFields(ctx, l, sgl, []gqlSchema.Field{field})
+}
+
+// ToJsonFields is ToJson for a query that answers more than one GraphQL field at the
+// top of a request: the response is one JSON object with a key for each of fields, in
+// their order. The query's blocks must be in that order too. With no fields the
+// response is in DQL form.
+func ToJsonFields(ctx context.Context, l *Latency, sgl []*SubGraph, fields []gqlSchema.Field) ([]byte,
+	error) {
 	sgr := &SubGraph{}
 	for _, sg := range sgl {
 		if sg.Params.Alias == "var" || sg.Params.Alias == "shortest" {
@@ -49,7 +61,7 @@ func ToJson(ctx context.Context, l *Latency, sgl []*SubGraph, field gqlSchema.Fi
 		}
 		sgr.Children = append(sgr.Children, sg)
 	}
-	data, err := sgr.toFastJSON(ctx, l, field)
+	data, err := sgr.toFastJSON(ctx, l, fields)
 
 	// don't log or wrap GraphQL errors
 	if x.IsGqlErrorList(err) {
@@ -1198,7 +1210,7 @@ type Extensions struct {
 	Metrics *api.Metrics    `json:"metrics,omitempty"`
 }
 
-func (sg *SubGraph) toFastJSON(ctx context.Context, l *Latency, field gqlSchema.Field) ([]byte,
+func (sg *SubGraph) toFastJSON(ctx context.Context, l *Latency, fields []gqlSchema.Field) ([]byte,
 	error) {
 	encodingStart := time.Now()
 	defer func() {
@@ -1228,10 +1240,10 @@ func (sg *SubGraph) toFastJSON(ctx context.Context, l *Latency, field gqlSchema.
 
 	// if there is a GraphQL field that means we need to encode the response in GraphQL form,
 	// otherwise encode it in DQL form.
-	if field != nil {
+	if len(fields) > 0 {
 		// if there were any GraphQL errors, we need to propagate them back to GraphQL layer along
 		// with the data. So, don't return here if we get an error.
-		err = sg.toGraphqlJSON(newGraphQLEncoder(ctx, enc), n, field)
+		err = sg.toGraphqlJSON(newGraphQLEncoder(ctx, enc), n, fields)
 	} else if err = sg.toDqlJSON(enc, n); err != nil {
 		return nil, err
 	}
@@ -1253,21 +1265,25 @@ func (sg *SubGraph) toDqlJSON(enc *encoder, n fastJsonNode) error {
 	return enc.encode(n)
 }
 
-func (sg *SubGraph) toGraphqlJSON(genc *graphQLEncoder, n fastJsonNode, f gqlSchema.Field) error {
+func (sg *SubGraph) toGraphqlJSON(genc *graphQLEncoder, n fastJsonNode, fields []gqlSchema.Field) error {
 	// GraphQL queries will always have at least one query whose results are visible to users,
 	// implying that the root fastJson node will always have at least one child. So, no need
 	// to check for the case where there are no children for the root fastJson node.
 
 	// if this field has any @custom(http: {...}) children,
 	// then need to resolve them first before encoding the final GraphQL result.
-	genc.processCustomFields(f, n)
+	// The fields are the top of one request: usually one, and more when one query answers
+	// several of them (ToJsonFields).
+	for _, f := range fields {
+		genc.processCustomFields(f, n)
+	}
 	// now encode the GraphQL results.
 	if !genc.encode(encodeInput{
 		parentField: nil,
-		parentPath:  f.PreAllocatePathSlice(),
+		parentPath:  fields[0].PreAllocatePathSlice(),
 		fj:          n,
 		fjIsRoot:    true,
-		childSelSet: []gqlSchema.Field{f},
+		childSelSet: fields,
 	}) {
 		// if genc.encode() didn't finish successfully here, that means we need to send
 		// data as null in the GraphQL response like this:

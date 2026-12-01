@@ -243,6 +243,10 @@ they form a Raft group and provide synchronous replication.
 		Flag("max-first",
 			"The largest page size (first) a list in a GraphQL query may ask for; a larger one "+
 				"is cut to it. 0, the default, sets no limit.").
+		Flag("share-count",
+			"Answer a list and the count of the same records (queryX and aggregateX with one "+
+				"filter, in one request) with one query, so that the filter and the rules are "+
+				"worked out once.").
 		String())
 
 	flag.String("cdc", worker.CDCDefaults, z.NewSuperFlagHelp(worker.CDCDefaults).
@@ -867,6 +871,7 @@ func run() {
 		worker.GraphQLDefaults)
 	x.Config.GraphQLDebug = x.Config.GraphQL.GetBool("debug")
 	resolve.SetPageLimits(int(x.Config.GraphQL.GetInt64("default-first")), int(x.Config.GraphQL.GetInt64("max-first")))
+	resolve.SetShareCount(x.Config.GraphQL.GetBool("share-count"))
 	if x.Config.GraphQL.GetString("lambda-url") != "" {
 		graphqlLambdaUrl, err := url.Parse(x.Config.GraphQL.GetString("lambda-url"))
 		if err != nil {

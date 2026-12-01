@@ -1270,6 +1270,9 @@ type queryContext struct {
 	// otherwise it would be nil. (Eg. nil cases: in case of a DQL query,
 	// a mutation being executed from GraphQL layer).
 	gqlField gqlSchema.Field
+	// gqlFields is set in place of gqlField when one query answers several GraphQL
+	// fields of a request (QueryGraphQLFields).
+	gqlFields []gqlSchema.Field
 	// nquadsCount maintains numbers of nquads which would be inserted as part of this request.
 	// In some cases(mostly upserts), numbers of nquads to be inserted can to huge(we have seen upto
 	// 1B) and resulting in OOM. We are limiting number of nquads which can be inserted in
@@ -1287,6 +1290,9 @@ type Request struct {
 	req *api.Request
 	// gqlField is the GraphQL field for which the request is being sent
 	gqlField gqlSchema.Field
+	// gqlFields is given in place of gqlField when the request answers several
+	// GraphQL fields with one query
+	gqlFields []gqlSchema.Field
 	// doAuth tells whether this request needs ACL authorization or not
 	doAuth AuthMode
 	// graphql: the request is the GraphQL layer's own, rewritten from a GraphQL
@@ -1400,6 +1406,27 @@ func getAuthMode(ctx context.Context) AuthMode {
 		return NeedAuthorize
 	}
 	return NoAuthorize
+}
+
+// answersGraphQL reports whether the response is to be in GraphQL form: for one field
+// or for several.
+func (qc *queryContext) answersGraphQL() bool {
+	return qc.gqlField != nil || len(qc.gqlFields) > 0
+}
+
+// QueryGraphQLFields is QueryGraphQL for a query that answers several fields at the top
+// of one GraphQL request: the response holds a key for each, in the order given, which
+// is the order the query's blocks must be in.
+func (s *Server) QueryGraphQLFields(ctx context.Context, req *api.Request,
+	fields []gqlSchema.Field) (*api.Response, error) {
+	if x.Config.QueryTimeout != 0 {
+		if d, _ := ctx.Deadline(); d.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, x.Config.QueryTimeout)
+			defer cancel()
+		}
+	}
+	return s.doQuery(ctx, &Request{req: req, gqlFields: fields, doAuth: getAuthMode(ctx), graphql: true})
 }
 
 // QueryGraphQL handles only GraphQL queries, neither mutations nor DQL.
@@ -1593,11 +1620,12 @@ func (s *Server) doQuery(ctx context.Context, req *Request) (resp *api.Response,
 	}
 
 	qc := &queryContext{
-		req:      req.req,
-		latency:  l,
-		span:     span,
-		graphql:  isGraphQL,
-		gqlField: req.gqlField,
+		req:       req.req,
+		latency:   l,
+		span:      span,
+		graphql:   isGraphQL,
+		gqlField:  req.gqlField,
+		gqlFields: req.gqlFields,
 
 		fromGraphQL: req.graphql,
 	}
@@ -1639,7 +1667,7 @@ func (s *Server) doQuery(ctx context.Context, req *Request) (resp *api.Response,
 		// execution ignoring the error as we still need to assign latency info to resp. If we can
 		// change the api.Response proto to have a field to contain GraphQL errors, that would be
 		// great. Otherwise, we will have to do such checks a lot and that would make code ugly.
-		if qc.gqlField != nil && x.IsGqlErrorList(rerr) {
+		if qc.answersGraphQL() && x.IsGqlErrorList(rerr) {
 			gqlErrs = rerr
 		} else {
 			return
@@ -1755,11 +1783,15 @@ func processQuery(ctx context.Context, qc *queryContext) (*api.Response, error) 
 	} else if qc.req.RespFormat == api.Request_RDF {
 		resp.Rdf, err = query.ToRDF(qc.latency, er.Subgraphs)
 	} else {
-		resp.Json, err = query.ToJson(ctx, qc.latency, er.Subgraphs, qc.gqlField)
+		if len(qc.gqlFields) > 0 {
+			resp.Json, err = query.ToJsonFields(ctx, qc.latency, er.Subgraphs, qc.gqlFields)
+		} else {
+			resp.Json, err = query.ToJson(ctx, qc.latency, er.Subgraphs, qc.gqlField)
+		}
 	}
 	// if err is just some error from GraphQL encoding, then we need to continue the normal
 	// execution ignoring the error as we still need to assign metrics and latency info to resp.
-	if err != nil && (qc.gqlField == nil || !x.IsGqlErrorList(err)) {
+	if err != nil && (!qc.answersGraphQL() || !x.IsGqlErrorList(err)) {
 		return resp, err
 	}
 	qc.span.AddEvent("Response",

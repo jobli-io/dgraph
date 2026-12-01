@@ -153,7 +153,8 @@ class Stack:
                 self.identity = ("svc-lambda", secrets.token_hex(12))
                 self.operator = ("e2e-operator", secrets.token_hex(12))
             self.c = c = DockerCluster("e2", 520, NETWORK, flags=P.OFF, acl_secret=secret, extra_alpha_args=P.ALPHA_ARGS + [
-                "--graphql", "lambda-url=http://%s:8686/graphql-worker" % L.NAME])
+                "--graphql", "lambda-url=http://%s:8686/graphql-worker" % L.NAME
+                + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")])
             if self.closed:
                 c.security = CLOSED_SECURITY
             self.tap = None
@@ -168,7 +169,9 @@ class Stack:
             L.start(bundle, self.as_caller, real="http://%s:8080" % AUTOMATION, network=NETWORK, alpha=c.alpha_internal(),
                     gateway_admin=admin, identity=self.identity)
         else:
-            self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA])
+            # SPIKE_SHARE_COUNT=1: a list and the count of the same records answered by one query
+            self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + [
+                "--graphql", P.LAMBDA + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")])
             self.tap = L.Tap(c.alpha_http(0)).start()
             L.start(bundle, self.as_caller)
         if self.closed:

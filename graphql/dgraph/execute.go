@@ -52,6 +52,31 @@ func (dg *DgraphEx) Execute(ctx context.Context, req *dgoapi.Request,
 	return resp, err
 }
 
+// ExecuteFields is Execute for a read-only query that answers several fields at the top
+// of one GraphQL request. The response's JSON holds a key for each field, in the order
+// given; the query's blocks must be in that order.
+func (dg *DgraphEx) ExecuteFields(ctx context.Context, req *dgoapi.Request,
+	fields []schema.Field) (*dgoapi.Response, error) {
+
+	span := trace.FromContext(ctx)
+	stop := x.SpanTimer(span, "dgraph.ExecuteFields")
+	defer stop()
+
+	if req == nil || req.Query == "" || len(fields) == 0 {
+		return nil, nil
+	}
+	if glog.V(3) {
+		glog.Infof("Executing Dgraph request for %d fields; with\nQuery: \n%s", len(fields), req.Query)
+	}
+
+	ctx = context.WithValue(ctx, edgraph.IsGraphql, true)
+	resp, err := (&edgraph.Server{}).QueryGraphQLFields(ctx, req, fields)
+	if !x.IsGqlErrorList(err) {
+		err = schema.GQLWrapf(err, "Dgraph execution failed")
+	}
+	return resp, err
+}
+
 // CommitOrAbort is the underlying dgraph implementation for committing a Dgraph transaction
 func (dg *DgraphEx) CommitOrAbort(ctx context.Context,
 	tc *dgoapi.TxnContext) (*dgoapi.TxnContext, error) {
