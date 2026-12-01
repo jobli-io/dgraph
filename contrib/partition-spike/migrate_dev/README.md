@@ -114,3 +114,25 @@ old gateway). An online restore in place was proven on a cluster with partitions
   `migrate_dev/rehearse_remote.py`.
 - The way there on dev: the export stage alone, from this build, against dev's alpha
   (`_RUN=preflight-20261201`, `_STAGES=export`).
+
+## The catalogue's part (found missing on dev, 2 Dec)
+
+`catalogue.migrate_root` gives each app the name of its owning workspace and gives the
+photos of apps and manifests the control plane's photo type. `web_migrate.py` does not run
+it: it had only been run by `probe_catalogue.py`, on the proof cluster that the playground
+and both rehearsals were copied from, so every rehearsal began with it already done. Dev
+was migrated without it: no app named an owner (nobody could list or maintain apps), and
+the eight app photos left the root with their workspaces.
+
+Dev was put right afterwards from the migration's own export, with `catalogue_fix.py`
+(`build` from the export, `apply` through `cloudbuild-catalogue.yaml`): 227 triples, in
+one transaction, nothing deleted. After it dev's root has what the playground's has: 25
+of 34 apps name an owner (the same nine do not in both), 8 apps have their photo, and
+the 26 accounts carry the photo-owner type.
+
+**Before production:** this step must be a stage of `web_migrate.py`, run before `anchors`
+(while the root still holds the workspaces), and the whole migration rehearsed from a copy
+that has not had it: the local backup of 23 Nov, or production's own data. Under the schema
+of before the release its two edges must be declared before they are written, as
+`catprefs` does for its own. Not written yet.
+

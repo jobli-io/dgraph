@@ -1,0 +1,24 @@
+# Applies the catalogue's part of the migration to dev (catalogue_fix.py). From
+# dgraph/contrib/partition-spike, after `catalogue_fix.py build ... migrate_dev/catalogue.rdf`:
+#   gcloud builds submit . --config=migrate_dev/cloudbuild-catalogue.yaml \
+#     --project=joblideploy --region=australia-southeast1 --substitutions=_DRY_RUN=1
+substitutions:
+  _PROJECT: joblidev
+  _ZONE: australia-southeast1-a
+  _CLUSTER: dev-jbox
+  _DRY_RUN: ""
+options:
+  pool:
+    name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
+  substitutionOption: ALLOW_LOOSE
+timeout: 1200s
+steps:
+  - id: catalogue
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    env:
+      - _PROJECT=$_PROJECT
+      - _ZONE=$_ZONE
+      - _CLUSTER=$_CLUSTER
+      - _DRY_RUN=$_DRY_RUN
+    args: ["-c", "bash migrate_dev/run_catalogue_fix.sh"]

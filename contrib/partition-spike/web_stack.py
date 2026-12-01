@@ -71,6 +71,11 @@ FLAGS = (T.TARGET + (T.DOOR + T.SERVICES if CLOSED else "")
          # workspace. The rules no longer let such a read through (graph/.graphql, 30 Nov),
          # so `open` now answers it with nothing; it is kept to show that.
          % os.environ.get("SPIKE_DISCOVERY", "declared"))
+# SPIKE_PERMISSION_TTL: how long a caller's grants and the door's answer are remembered
+# (5s as deployed), to measure what a longer time saves
+if os.environ.get("SPIKE_PERMISSION_TTL"):
+    for _flag in ("partition-grants-ttl", "partition-door-ttl"):
+        FLAGS = FLAGS.replace("%s=5s" % _flag, "%s=%s" % (_flag, os.environ["SPIKE_PERMISSION_TTL"]))
 SERVICE = "svc-lambda"
 AUTOMATION, AUTOMATION_PORT = "jobli-automation-new", 8094
 AGENTS, AGENTS_PORT = "jobli-agents-new", 8010
