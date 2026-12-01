@@ -15,15 +15,20 @@ EXPORT="migration/${_RUN}/export"
 echo "== cluster ${_CLUSTER} (${_PROJECT}), run ${_RUN}"
 gcloud container clusters get-credentials "${_CLUSTER}" --project="${_PROJECT}" --zone="${_ZONE}" --internal-ip
 
-# Only an alpha in migrate mode is migrated: partitions named by a header, ACL off. An
-# export alone (to try the way there) may run in any mode.
-flags=$(kubectl -n dgraph get statefulset dgraph-dgraph-alpha \
-  -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="DGRAPH_ALPHA_FEATURE_FLAGS")]}{.value}{end}')
+# Only an alpha in migrate mode is migrated: partitions named by a header, ACL off. It is
+# asked of what the running alpha says at its start, not of its configuration: on 1 Dec
+# the setting was configured and never reached the engine. An export alone (to try the
+# way there) may run in any mode.
 if [ "$*" != "export" ]; then
-  case "$flags" in
-    *partition-resolver=header*) echo "the alpha is in migrate mode" ;;
-    *) echo "ERROR: the alpha is not in migrate mode (dgraph_partition_mode = \"migrate\"): refusing to migrate"; exit 1 ;;
-  esac
+  # counted, not grep -q: with pipefail, grep leaving early can fail the pipe
+  said=$(kubectl -n dgraph logs dgraph-dgraph-alpha-0 --tail=-1 2>/dev/null \
+      | grep -c 'partition namespaces run UNSAFE (header)' || true)
+  if [ "${said:-0}" -gt 0 ]; then
+    echo "the alpha is in migrate mode (its start says partitions are on, named by a header)"
+  else
+    echo "ERROR: the running alpha does not say it is in migrate mode (dgraph_partition_mode = \"migrate\"): refusing to migrate"
+    exit 1
+  fi
 fi
 alpha_ip=$(kubectl -n dgraph get service dgraph-dgraph-alpha -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
 [ -n "$alpha_ip" ] || { echo "ERROR: no address for the alpha"; exit 1; }
