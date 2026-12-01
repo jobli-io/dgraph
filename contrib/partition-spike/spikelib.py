@@ -307,6 +307,8 @@ class Cluster:
 # The branch's engine built for Linux, to run in a container:
 #   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o <ROOT>/bin/linux/dgraph ./dgraph/
 BIN_LINUX_DIR = os.environ.get("SPIKE_BIN_LINUX", os.path.join(ROOT, "bin", "linux"))
+# SPIKE_STOCK_IMAGE: run a deployed engine image instead (the one dev runs, to compare with)
+STOCK_IMAGE = os.environ.get("SPIKE_STOCK_IMAGE", "")
 
 
 class DockerCluster(Cluster):
@@ -329,7 +331,7 @@ class DockerCluster(Cluster):
         self.network = network
         # the file that holds the ACL secret, on this host: with one, the alpha runs with ACL on
         self.acl_secret = acl_secret
-        if not os.path.exists(os.path.join(BIN_LINUX_DIR, "dgraph")):
+        if not STOCK_IMAGE and not os.path.exists(os.path.join(BIN_LINUX_DIR, "dgraph")):
             raise SystemExit("no Linux build of the engine in %s (see spikelib.BIN_LINUX_DIR)" % BIN_LINUX_DIR)
         super().__init__(name, offset, alphas=1, flags=flags, extra_alpha_args=extra_alpha_args, fresh=fresh)
         # Requests reach the alpha from the other containers and, through the published port,
@@ -355,13 +357,25 @@ class DockerCluster(Cluster):
     def _run(self, key, name, args, publish=None):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         cmd = ["docker", "run", "-d", "--name", name, "--network", self.network,
-               "-e", "DGRAPH_TABLET_SIZE_INTERVAL=20s",
-               "-v", "%s:/spikebin:ro" % BIN_LINUX_DIR, "-v", "%s-data:/data" % name, "-w", "/data"]
+               "-e", "DGRAPH_TABLET_SIZE_INTERVAL=20s", "-v", "%s-data:/data" % name, "-w", "/data"]
+        if STOCK_IMAGE:
+            # an engine image as deployed (amd64, run emulated here), in place of the branch's
+            # build: its binary is the image's own, and it is given no flag it does not know
+            cmd += ["--platform", "linux/amd64", "--entrypoint", "/usr/local/bin/dgraph"]
+            if "--feature-flags" in args:
+                i = args.index("--feature-flags")
+                if args[i + 1] in ("partition-namespaces=false", ""):
+                    args = args[:i] + args[i + 2:]
+                else:
+                    raise SystemExit("%s cannot be run with the feature flags %r" % (STOCK_IMAGE, args[i + 1]))
+        else:
+            cmd += ["-v", "%s:/spikebin:ro" % BIN_LINUX_DIR]
         if self.acl_secret:
             cmd += ["-v", "%s:/acl-secret:ro" % self.acl_secret]
         if publish:
             cmd += ["-p", publish]
-        r = subprocess.run(cmd + [self.IMAGE, "/spikebin/dgraph"] + args, capture_output=True, text=True)
+        image = [STOCK_IMAGE] if STOCK_IMAGE else [self.IMAGE, "/spikebin/dgraph"]
+        r = subprocess.run(cmd + image + args, capture_output=True, text=True)
         if r.returncode:
             raise SystemExit("%s did not start: %s" % (name, r.stderr[-400:]))
         self.procs[key] = name
