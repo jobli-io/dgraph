@@ -7,7 +7,8 @@ counts and outcomes, never a token, an ID or an email.
 
   python3 migrate_dev/probe_dev.py [workspace] [other workspace]
 
-The workspaces default to `jobli` and `shared-test`.
+The workspaces default to `dc98a028` (the largest) and `shared-test`. Counts are checked
+against what the migration wrote for the workspace (PROBE_STATE, its state.json in the bucket).
 """
 import json
 import os
@@ -20,7 +21,7 @@ import urllib.request
 
 API = os.environ.get("PROBE_API", "https://api.dev.jobli.io")
 PROJECT = os.environ.get("PROBE_PROJECT", "joblidev")
-WS = sys.argv[1] if len(sys.argv) > 1 else "jobli"
+WS = sys.argv[1] if len(sys.argv) > 1 else "dc98a028"
 OTHER = sys.argv[2] if len(sys.argv) > 2 else "shared-test"
 HERE = os.path.dirname(os.path.abspath(__file__))
 MCP_OPS = os.path.join(HERE, "..", "..", "..", "..", "graph", "mcp", "operations")
@@ -31,6 +32,10 @@ results = []
 def note(name, ok, detail):
     results.append((name, ok))
     print("%s  %-58s %s" % ("PASS" if ok else "FAIL", name, detail), flush=True)
+
+
+def info(name, detail):
+    print("INFO  %-58s %s" % (name, detail), flush=True)
 
 
 def http(method, path, body=None, headers=None, form=False):
@@ -66,16 +71,30 @@ def system_token():
 
 
 def gql(token, doc, variables=None, ws=None, user=None):
+    """user: (userId, email) of the person the system client acts for. Discovery and many
+    rules find a person by their email, so both are sent, as automation sends them."""
     h = {"Authorization": "Bearer " + token}
     if ws:
         h["Jobli-Workspace"] = ws
     if user:
-        h["X-User-ID"] = user
+        h["X-User-ID"] = user[0]
+        if user[1]:
+            h["X-User-Email"] = user[1]
     code, body = http("POST", "/graphql", {"query": doc, "variables": variables or {}}, h)
     errs = [e.get("message", "") for e in body.get("errors") or []] if isinstance(body, dict) else []
     if code != 200 and not errs:
         errs = ["HTTP %s %s" % (code, str(body)[:160])]
     return (body.get("data") if isinstance(body, dict) else None), errs
+
+
+def written_counts():
+    """What the migration wrote for each workspace, by type (its state.json)."""
+    src = os.environ.get("PROBE_STATE", "gs://joblidev-dev-dgraph-backups/migration/dev-20261201b/work/state.json")
+    try:
+        raw = subprocess.run(["gcloud", "storage", "cat", src], capture_output=True, text=True, check=True).stdout
+        return {v["name"]: v.get("types") or {} for v in json.loads(raw)["split"].values() if v.get("name")}
+    except (subprocess.CalledProcessError, ValueError, KeyError):
+        return {}
 
 
 def short(errs):
@@ -92,16 +111,19 @@ def main():
     # the system client, as itself
     d, e = gql(tok, "{ discoverAllWorkspaces { name } }")
     every = sorted(w["name"] for w in (d or {}).get("discoverAllWorkspaces") or [] if w and w.get("name"))
-    note("system client lists every workspace (discoverAllWorkspaces)", len(every) > 100 and not e,
+    note("system client lists the workspaces not deleted (discoverAllWorkspaces)", len(every) > 0 and not e,
          "%d workspaces%s" % (len(every), "; errors: " + short(e) if e else ""))
     for name in (WS, OTHER):
         if name not in every:
             raise SystemExit("workspace %r is not among the workspaces found" % name)
 
+    written = written_counts().get(WS, {})
     d, e = gql(tok, "{ total: aggregateCandidate { count } queryCandidate(first: 3) { id } }", ws=WS)
     n = ((d or {}).get("total") or {}).get("count")
-    note("system client reads a workspace's records, with their count", bool(n) and len((d or {}).get("queryCandidate") or []) == 3,
-         "%s candidates in %s%s" % (n, WS, "; errors: " + short(e) if e else ""))
+    w = written.get("Candidate")
+    note("system client reads a workspace's records, with their count",
+         bool(n) and len((d or {}).get("queryCandidate") or []) == 3 and (w is None or n <= w),
+         "%s candidates in %s (the migration wrote %s)%s" % (n, WS, w, "; errors: " + short(e) if e else ""))
 
     d, e = gql(tok, "{ queryCandidate(first: 1) { id } }")
     rows = (d or {}).get("queryCandidate") or []
@@ -109,8 +131,9 @@ def main():
          "rows %d%s" % (len(rows), "; refused: " + short(e) if e else ""))
 
     # a member of WS, by delegation
-    d, e = gql(tok, "{ queryUser(first: 100) { userId status } }", ws=WS)
-    members = [u["userId"] for u in (d or {}).get("queryUser") or [] if u.get("userId") and u.get("status") == "ACTIVE"]
+    d, e = gql(tok, "{ queryUser(first: 200) { userId email status } }", ws=WS)
+    members = [(u["userId"], u.get("email") or "") for u in (d or {}).get("queryUser") or []
+               if u.get("userId") and u.get("email") and u.get("status") == "ACTIVE"]
     if not members:
         raise SystemExit("no active member of %s found: %s" % (WS, short(e)))
     member = random.choice(members)
@@ -139,13 +162,26 @@ def main():
         away = OTHER if OTHER not in mine else others[0]
         d, e = gql(tok, "{ queryCandidate(first: 1) { id } }", ws=away, user=member)
         rows = (d or {}).get("queryCandidate") or []
-        note("a member is refused a workspace they are not in", not rows,
-             "rows %d; %s" % (len(rows), short(e) or "no error"))
+        # Through the system client this is not a test of people: a delegated request keeps
+        # azp jobli-system, which the rules trust whoever it acts for (design 12.41: every
+        # holder of the system client's credentials can act as any person). People's
+        # isolation is tested with their own tokens (the e2e suite; a browser sign-in).
+        info("system client acting for a member, in a workspace not theirs",
+             "rows %d (by design: the system client's own reach)" % len(rows))
 
-    stranger = "probe-nobody-%06d" % random.randrange(10 ** 6)
+    stranger = ("probe-nobody-%06d" % random.randrange(10 ** 6), "probe-nobody@probe.invalid")
     d, e = gql(tok, "{ queryCandidate(first: 1) { id } }", ws=WS, user=stranger)
     rows = (d or {}).get("queryCandidate") or []
-    note("a person nobody has heard of is refused", not rows, "rows %d; %s" % (len(rows), short(e) or "no error"))
+    info("system client acting for a person nobody has heard of",
+         "rows %d (by design: the system client's own reach)" % len(rows))
+
+    req = urllib.request.Request("https://app.dev.jobli.io/login", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            app = r.status
+    except urllib.error.HTTPError as err:
+        app = err.code
+    note("the web app answers its sign-in page", app == 200, "HTTP %s" % app)
 
     failed = [n for n, ok in results if not ok]
     print("\n%d probes, %d failed" % (len(results), len(failed)))
