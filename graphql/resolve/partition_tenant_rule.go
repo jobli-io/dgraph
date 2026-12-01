@@ -91,6 +91,11 @@ func tenantRulesUnder(sch schema.Schema, f schema.Field, names map[string]bool) 
 		return
 	}
 	if t := f.Type(); t != nil {
+		if t.IsAggregateResult() {
+			// a count is of the records of the type it is made for, under that type's
+			// rules; its result type has none
+			t = f.ConstructedFor()
+		}
 		for _, n := range sch.TenantRulesOf(t.Name()) {
 			names[n] = true
 		}

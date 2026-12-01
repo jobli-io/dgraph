@@ -34,6 +34,7 @@ type App @scope(plane: control) @auth(update: { and: [
 type Plugin {
 	id: ID!
 	hasApp: App
+	apps: [App]
 }
 `
 
@@ -79,6 +80,10 @@ func TestTenantRulesAreFoundUnderWhatARequestNames(t *testing.T) {
 	require.Len(t, names(`{ queryApp { slug } }`), 1)
 	require.Len(t, names(`{ queryPlugin { id hasApp { slug } } }`), 1, "reached through an edge")
 	require.Empty(t, names(`{ queryPlugin { id } }`))
+	// A count is of the records of the type it is made for, and under that type's rules:
+	// its own result type has none.
+	require.Len(t, names(`{ aggregateApp { count } }`), 1, "a count of the type")
+	require.Len(t, names(`{ queryPlugin { id appsAggregate { count } } }`), 1, "a count under an edge")
 
 	// Outside a partition there is no tenant to ask: the request goes on with no answer.
 	op, err := sch.Operation(&schema.Request{Query: `{ queryApp { slug } }`})
