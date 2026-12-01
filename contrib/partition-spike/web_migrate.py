@@ -493,10 +493,21 @@ def ruled_predicates(schema):
     return out
 
 
+def release_schema():
+    """The schema the release deploys, read from SPIKE_GRAPHQL (a copy of graph/.graphql sent
+    with the run). Against an alpha this machine does not run, the schema is not read from
+    the alpha: P.get_schema loads a marked copy back into an alpha whose schema lacks the
+    markers, and a deployment's alpha holds the schema of before the release."""
+    path = os.environ.get("SPIKE_GRAPHQL", "")
+    if not path or not os.path.exists(path):
+        raise SystemExit("SPIKE_GRAPHQL names no file: the release's graph/.graphql is needed for `dangling`")
+    return P.unmarked(open(path).read())
+
+
 def dangling_edges(c):
     """(workspace, the edge as a triple, its predicate) for every edge, in a workspace's
     records, to a record with no type, where the type the edge leads to has a query rule."""
-    ruled = ruled_predicates(P.get_schema(c))
+    ruled = ruled_predicates(release_schema() if REMOTE else P.get_schema(c))
     a = assign(state()["export"])
     where, typed, names = a["where"], a["typed"], a["names"]
     for line in root_lines(state()["export"]):

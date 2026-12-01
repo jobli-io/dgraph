@@ -46,6 +46,7 @@ kubectl -n dgraph logs dgraph-dgraph-alpha-0 | grep 'partition namespaces run UN
 From `dgraph/contrib/partition-spike`:
 
 ```sh
+cp ../../../graph/.graphql migrate_dev/release.graphql   # the release's schema (graph ia/partition-build)
 gcloud builds submit . --config=migrate_dev/cloudbuild.yaml \
   --project=joblideploy --region=australia-southeast1 \
   --substitutions=_RUN=dev-20261201,_STAGES=

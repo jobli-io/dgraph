@@ -54,6 +54,8 @@ export MIGRATE_EXPORT_FETCH="gs://${_BUCKET}/${EXPORT}"
 # the scripts' shared module asks for a signing key at import; the migration signs nothing
 export SPIKE_JWT_SECRET="not-used-by-the-migration"
 export SPIKE_ROOT="/workspace/spike"
+# the release's schema, sent with the run (README.md): `dangling` reads its rules from it
+export SPIKE_GRAPHQL="/workspace/migrate_dev/release.graphql"
 
 # The Cloud SDK image keeps its Python with gcloud, off the PATH; the migration needs only
 # the standard library
