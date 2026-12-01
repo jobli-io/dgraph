@@ -55,10 +55,15 @@ import time
 import catalogue as K
 import proof_real as P
 import web_stack
-from spikelib import Cluster
+from spikelib import Cluster, RemoteCluster
 from web_stack import HOME, NAME
 
-WORK = os.path.join(HOME, "migrate")
+# MIGRATE_ALPHA: migrate an alpha this machine does not run (the deployment's), by its HTTP
+# address, instead of the playground's. Its export is written where MIGRATE_EXPORT_DEST says
+# (a bucket, as its backups are) and fetched from MIGRATE_EXPORT_FETCH; what this run keeps is
+# in MIGRATE_WORK. See migrate_dev/README.md.
+REMOTE = os.environ.get("MIGRATE_ALPHA", "").strip()
+WORK = os.environ.get("MIGRATE_WORK") or os.path.join(HOME, "migrate")
 STATE = os.path.join(WORK, "state.json")
 # Records of the control plane: they stay in the root namespace, and a workspace's walk does
 # not go through them into other workspaces.
@@ -84,6 +89,8 @@ def keep_state(**kv):
 
 
 def cluster():
+    if REMOTE:
+        return RemoteCluster(REMOTE, WORK)
     return Cluster(NAME, 700, flags=P.HEADER_MODE, extra_alpha_args=P.ALPHA_ARGS + ["--graphql", P.LAMBDA], fresh=False)
 
 
@@ -99,7 +106,46 @@ def root_lines(files):
                 yield LABEL.sub(b" .", line) if m else line
 
 
+def stage_export_remote(c):
+    """The export of an alpha this machine does not run: written by the alpha where
+    MIGRATE_EXPORT_DEST says, then copied here from MIGRATE_EXPORT_FETCH (when they are not
+    the same folder of this machine)."""
+    dest = os.environ.get("MIGRATE_EXPORT_DEST", "").strip()
+    fetch = os.environ.get("MIGRATE_EXPORT_FETCH", "").strip()
+    if not dest:
+        raise SystemExit("MIGRATE_EXPORT_DEST names where the alpha writes its export")
+    local = os.path.join(WORK, "export")
+    shutil.rmtree(local, ignore_errors=True)
+    os.makedirs(local)
+    start = time.time()
+    task = c.admin('mutation($d: String!) { export(input: {format: "rdf", destination: $d}) { taskId } }',
+                   variables={"d": dest})["export"]["taskId"]
+    status = "Queued"
+    while status in ("Queued", "Running", "Unknown"):
+        time.sleep(5)
+        status = c.admin('{ task(input: {id: "%s"}) { status } }' % task)["task"]["status"]
+    if status != "Success":
+        raise SystemExit("the export did not finish: %s" % status)
+    print("export: written by the alpha in %.0f s" % (time.time() - start), flush=True)
+    if fetch:
+        import subprocess
+        r = subprocess.run(["gcloud", "storage", "cp", "-r", fetch.rstrip("/") + "/*", local], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit("the export could not be fetched from %s: %s" % (fetch, r.stderr[-600:]))
+        where = local
+    else:
+        where = dest
+    files = sorted(glob.glob(os.path.join(where, "**", "*.rdf.gz"), recursive=True))
+    if not files:
+        raise SystemExit("the export has no .rdf.gz files in %s" % where)
+    print("export: %d files, %.1f GB, in %.0f s" % (len(files), sum(os.path.getsize(f) for f in files) / 1e9,
+                                                   time.time() - start), flush=True)
+    keep_state(export=files)
+
+
 def stage_export(c):
+    if REMOTE:
+        return stage_export_remote(c)
     shutil.rmtree(os.path.join(c.alpha_dir(0), "export"), ignore_errors=True)
     start = time.time()
     task = c.admin('mutation { export(input: {format: "rdf"}) { taskId } }')["export"]["taskId"]
@@ -711,7 +757,9 @@ def main():
     unknown = [a for a in asked if a not in dict(STAGES)]
     if unknown:
         raise SystemExit(__doc__)
-    if not os.path.isdir(os.path.join(HOME, "alpha0")):
+    if REMOTE:
+        print("migrating the alpha at %s; this run's files are in %s" % (REMOTE, WORK), flush=True)
+    elif not os.path.isdir(os.path.join(HOME, "alpha0")):
         if not os.environ.get("SPIKE_PLAYGROUND"):
             raise SystemExit("there is no playground yet: run web_stack.py up once")
         web_stack.copy()   # a rehearsal: a new copy of the source

@@ -1,0 +1,32 @@
+# The migration of dev's alpha into partitions (README.md). Submitted by hand, from
+# dgraph/contrib/partition-spike:
+#
+#   gcloud builds submit . --config=migrate_dev/cloudbuild.yaml \
+#     --project=joblideploy --region=australia-southeast1 \
+#     --substitutions=_RUN=dev-20261201,_STAGES=
+#
+# _RUN names the run: a second submit with the same _RUN goes on from what the first kept.
+# _STAGES is empty for every stage not yet done, or one stage (export: to try the way there).
+substitutions:
+  _PROJECT: joblidev
+  _ZONE: australia-southeast1-a
+  _CLUSTER: dev-jbox
+  _BUCKET: joblidev-dev-dgraph-backups
+  _RUN: ""
+  _STAGES: ""
+options:
+  pool:
+    name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
+  substitutionOption: ALLOW_LOOSE
+timeout: 14400s
+steps:
+  - id: migrate
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    env:
+      - _PROJECT=$_PROJECT
+      - _ZONE=$_ZONE
+      - _CLUSTER=$_CLUSTER
+      - _BUCKET=$_BUCKET
+      - _RUN=$_RUN
+    args: ["-c", "[ -n \"$_RUN\" ] || { echo 'set _RUN'; exit 1; }; bash migrate_dev/run.sh $_STAGES"]

@@ -1,0 +1,115 @@
+# Migrating dev into partitions: the runbook for steps 9 to 13
+
+Release plan steps 9 to 13, in the window that started with the gateway (step 8). Dev's
+sign-in is refused from the gateway's deploy until step 13 deploys the new schema.
+
+The migration is `web_migrate.py` (design 12.45 says what each stage does and what the
+rehearsal found). Against dev it runs in remote mode (`MIGRATE_ALPHA`), from a one-off
+Cloud Build on the private worker pool: the pool is inside the network the alpha is on and
+its address is allowed to call the alpha's admin API, as the graph build's schema deploy
+already is. Nothing is port-forwarded.
+
+## Before starting
+
+- The pre-partition backup is in `gs://joblidev-dev-dgraph-backups/release/pre-partition/dgraph_20261201/`
+  (full, 1 Dec 19:50 AEST). It is the restore point.
+- The gateway (step 8) is deployed: `https://api.dev.jobli.io/.well-known/jwks.json` answers.
+- `kubectl` reaches the dev cluster from your network (your address is in its authorized
+  networks).
+
+## Step 9: the alpha in migrate mode
+
+In `infrastructure/environments/dev/main.tf`, set
+
+```hcl
+locals {
+  dgraph_partition_mode = "migrate"
+}
+```
+
+commit, fast-forward `dev`, push `dev` only (pushing the feature branch at the same time
+starts a second plan that takes the state lock). The pipeline plans and applies.
+
+What changes: the alpha restarts with partitions on, a request naming its partition in a
+header, ACL off (`partition-unsafe=header,no-acl`); the schema deploy now writes the
+schema's verification line to trust the gateway's key set. No partitions exist yet.
+
+Check:
+
+```sh
+kubectl -n dgraph get pods                     # alpha and zero ready, image latest200
+kubectl -n dgraph logs dgraph-dgraph-alpha-0 | grep 'partition namespaces run UNSAFE (header)'
+```
+
+## Step 11: the migration
+
+From `dgraph/contrib/partition-spike`:
+
+```sh
+gcloud builds submit . --config=migrate_dev/cloudbuild.yaml \
+  --project=joblideploy --region=australia-southeast1 \
+  --substitutions=_RUN=dev-20261201,_STAGES=
+```
+
+It refuses to run unless the alpha is in migrate mode. Then, in order, each stage not
+already done: `export` (the alpha writes it to the bucket, the build fetches it), `split`,
+`load`, `verify`, `dangling`, `signin`, `catprefs`, `anchors`, `clean`. About 45 minutes
+on the rehearsal's data, plus the fetch; it has four hours.
+
+Watch the log (the build's page, or `gcloud builds log --stream <id> --project=joblideploy
+--region=australia-southeast1`). The lines that matter:
+
+| Stage | Expect |
+| :--- | :--- |
+| load | `N workspaces in their partitions ...; 0 failed` |
+| verify | `verify: N workspaces, M members in their partitions; 0 differ from the source` |
+| anchors | no workspace and no user left in the root namespace |
+| clean | the root namespace holds the control plane only; no batch left undone |
+
+Nothing is removed from the root namespace unless `verify` agrees. If the build stops
+(an error, the time limit), submit the same command with the same `_RUN`: it goes on from
+what the run kept in `gs://joblidev-dev-dgraph-backups/migration/<_RUN>/work`. Do not start
+a new `_RUN` once `anchors` has begun: a new export would no longer hold what was removed.
+
+## Step 12: serve
+
+Set `dgraph_partition_mode = "serve"`, commit, push `dev`. The alpha restarts with every
+partition flag on, ACL on and `share-count=true`; the ACL set-up job sets groot's password
+and makes `svc-lambda` in the services group.
+
+Check: `kubectl -n dgraph get jobs` shows the ACL set-up job complete; the alpha's log
+names no error at start.
+
+## Step 13: graph, and the services
+
+Merge graph `ia/partition-build` into `dev` and push: its build deploys the schema (logging
+in as groot), lambda (as `svc-lambda`), agents and MCP. Storage goes with it (step 14), then
+the web app (15) and the other services (16).
+
+Check, in order: the schema deploy's log says the schema was updated; signing in to dev
+works and a workspace's lists load; a person who is not a member of a workspace is refused
+it; an MCP list tool answers `total`.
+
+## If it has to be undone
+
+Before step 13, put `dgraph_partition_mode = "off"`, apply, and restore the pre-partition
+backup into the alpha:
+
+```graphql
+mutation { restore(input: {
+  location: "s3://storage.googleapis.com/joblidev-dev-dgraph-backups/release/pre-partition/dgraph_20261201?secure=true"
+}) { code message } }
+```
+
+sent to the alpha's `/admin` from inside the network (the same Cloud Build way, or a pod),
+then put the gateway's `dev` branch back to `f38717fb4` with a new commit (it redeploys the
+old gateway). An online restore in place was proven on a cluster with partitions
+(`proof_backup_restore.py`); restoring dev itself this way has not been rehearsed.
+
+## What has been tried
+
+- The migration's stages: on two copies of the restored dev data (design 12.45).
+- Remote mode, against a local alpha in migrate mode, with the export to a folder:
+  `migrate_dev/rehearse_remote.py`.
+- The way there on dev: the export stage alone, from this build, against dev's alpha
+  (`_RUN=preflight-20261201`, `_STAGES=export`).

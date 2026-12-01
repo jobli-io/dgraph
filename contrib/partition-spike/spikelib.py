@@ -304,6 +304,45 @@ class Cluster:
         return n
 
 
+class RemoteCluster(Cluster):
+    """An alpha this machine does not run: the deployment's, for the migration. Requests
+    only; nothing is started or stopped, and nothing is read from the alpha's disk.
+
+    url is the alpha's HTTP address; work is a folder of this machine's for what the caller
+    keeps (the export it fetched, its state)."""
+
+    def __init__(self, url, work):
+        self.name = "remote"
+        self.offset = 0
+        self.n = 1
+        self.flags = ""
+        self.env = dict(os.environ)
+        self.extra = []
+        self.security = ""
+        self.acl = None
+        self.dir = work
+        self.procs = {}
+        self.url = url.rstrip("/")
+        os.makedirs(work, exist_ok=True)
+
+    def alpha_http(self, i=0):
+        return self.url
+
+    def start(self, wait=True):
+        if wait:
+            self.wait_ready(0, timeout=300)
+        return self
+
+    def stop(self):
+        pass
+
+    def start_zero(self):
+        raise SystemExit("a remote cluster is not started from here")
+
+    def start_alpha(self, i=0):
+        raise SystemExit("a remote cluster is not started from here")
+
+
 # The branch's engine built for Linux, to run in a container:
 #   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o <ROOT>/bin/linux/dgraph ./dgraph/
 BIN_LINUX_DIR = os.environ.get("SPIKE_BIN_LINUX", os.path.join(ROOT, "bin", "linux"))
