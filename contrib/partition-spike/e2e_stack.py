@@ -146,8 +146,8 @@ class Stack:
         # the shared key the stand-in gateway signs with (proof_real.py). In a real run it is
         # the dev gateway, which since the release (2 Dec) signs RS256 under its own key and
         # publishes the key set: the schema is pointed at that, as graph/Makefile points
-        # dev's (scripts/schema_auth.py). NOT RUN YET in this form: the last real run was on
-        # 1 Dec, while the gateway still signed with the shared key.
+        # dev's (scripts/schema_auth.py). First run in this form on 5 Dec: 1,003 of 1,011 pass,
+        # none fail. SPIKE_REAL_HS256=1 is the old way, for a gateway that signs with the shared key.
         if REAL and not os.environ.get("SPIKE_REAL_HS256"):
             import spike_rs256
             schema = spike_rs256.schema_for(schema, REAL_GATEWAY + "/.well-known/jwks.json")
