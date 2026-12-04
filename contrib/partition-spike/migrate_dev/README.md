@@ -130,9 +130,16 @@ one transaction, nothing deleted. After it dev's root has what the playground's 
 of 34 apps name an owner (the same nine do not in both), 8 apps have their photo, and
 the 26 accounts carry the photo-owner type.
 
-**Before production:** this step must be a stage of `web_migrate.py`, run before `anchors`
-(while the root still holds the workspaces), and the whole migration rehearsed from a copy
-that has not had it: the local backup of 23 Nov, or production's own data. Under the schema
-of before the release its two edges must be declared before they are written, as
-`catprefs` does for its own. Not written yet.
+**Now the first stage (4 Dec, `c418d5a8a`).** `web_migrate.py` runs it as `catalogue`,
+before `export`: run after the export, the split has already sent the photos to their
+workspaces, and `clean` would remove them from the root with the rest. Production's schema
+declares none of what it writes (no `GlobalPhoto`, no `ownerWorkspace`), so the stage first
+declares all of it with the release schema's types (the two edges as single uids, the
+size as an int), then writes, then checks what it must leave: every app that has a
+workspace names it, every app photo has the control plane's type, every account the
+photo-owner type. It refuses to run once a run has exported. A run of the whole migration
+(`_STAGES` empty) on production starts with it.
+
+Rehearsed from data that never had it (`run/rj-before-catalogue`, the proof cluster as it
+was on 29 Nov, copied with `SPIKE_SOURCE`): see design 12.49 for what each stage gave.
 
