@@ -143,3 +143,28 @@ photo-owner type. It refuses to run once a run has exported. A run of the whole 
 Rehearsed from data that never had it (`run/rj-before-catalogue`, the proof cluster as it
 was on 29 Nov, copied with `SPIKE_SOURCE`): see design 12.49 for what each stage gave.
 
+
+## Other workspaces' records in the workspace that owns the apps (found 5 Dec)
+
+Until 5 Dec the split followed an app's lists of everything it made (`hasCreated`,
+`hasUpdated`, `hasPlugin`), so the workspace that owns the apps (`jobli`) was given every other
+workspace's records that name no workspace: audit records, addresses, messages (design 12.50).
+`web_migrate.py` no longer does: a workspace's walk ends at a control-plane record, what only
+those lists reach is listed (`unowned.txt`) and removed from the root by `clean`, and the split
+writes nothing if more than one record in a thousand is kept by two workspaces
+(`MIGRATE_ALLOW_SHARED=1` to go on, for data looked at and found so).
+
+Dev, migrated on 1 Dec, was repaired on 5 Dec with `misplaced_fix.py`:
+
+    python3 migrate_dev/misplaced_fix.py build <the migration's export> <out>     # reads only
+    DRY_RUN=1 MIGRATE_ALPHA=http://localhost:18080 DGRAPH_GROOT_PASSWORD=... \
+        python3 migrate_dev/misplaced_fix.py apply <out>                          # counts
+    MIGRATE_ALPHA=... DGRAPH_GROOT_PASSWORD=... python3 migrate_dev/misplaced_fix.py apply <out>
+
+through `kubectl -n dgraph port-forward pod/dgraph-dgraph-alpha-0 18080:8080`, the operator's
+password read from the cluster's secret into the environment. 83,789 records out of 165
+partitions, 83,476 of them out of `jobli`. An environment migrated with the fixed split does
+not need it.
+
+Before production's migration: count the Plugin records that have no workspace edge. Such a
+record goes to whichever workspace reaches it (dev has six, the 23 Nov data 191).

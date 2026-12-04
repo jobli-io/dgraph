@@ -14,8 +14,9 @@ proof_real.stage_extract moved the first, for every workspace at once:
            it, which is what happened to dev (migrate_dev/README.md)
   export   the root namespace is exported
   split    one pass says which workspace each record is in (`inWorkspace`, or the groups it
-           is in; what says nothing goes with the record that reaches it), a second writes
-           one file of triples per workspace, every ID kept
+           is in; what says nothing goes with the record that reaches it, but not through a
+           control-plane record: an app's lists of what it made reach every workspace), a
+           second writes one file of triples per workspace, every ID kept
   load     each workspace gets a partition under its name and its triples, and its records
            are counted by type against what was written for it; the copies of control-plane
            records are then taken out of it (catalogue.strip_partition)
@@ -75,6 +76,10 @@ STATE = os.path.join(WORK, "state.json")
 # not go through them into other workspaces.
 CONTROL = {b"IntegrationApp", b"IntegrationAppManifest", b"UserAccount", b"DeviceToken", b"NotificationPreference",
            b"CategoryPreference", b"GlobalPhoto", b"GlobalPhotoOwner"}
+# The lists a control-plane record keeps of workspaces' records: everything an app made or
+# changed and every installation of it, in every workspace; an account's profiles.
+LISTS = {b"IntegrationApp.hasCreated", b"IntegrationApp.hasUpdated", b"IntegrationApp.hasPlugin",
+         b"IntegrationAppManifest.hasInstalledPlugin", b"UserAccount.hasUserProfile"}
 LABEL = re.compile(rb" <0x([0-9a-f]+)> \.$")
 WS_NAME = re.compile(rb'^<(0x[0-9a-f]+)> <Workspace\.name> "((?:[^"\\]|\\.)*)"')
 
@@ -171,6 +176,7 @@ def assign(files):
     (`where`) and which copy it as a leaf (`refs_of`)."""
     start = time.time()
     out_edges, owner, groups, workspaces, names, control, typed, triples = {}, {}, {}, set(), {}, set(), set(), 0
+    listed = set()
     for line in root_lines(files):
         triples += 1
         m = P.EDGE.match(line)
@@ -181,6 +187,8 @@ def assign(files):
                 owner[s] = o
             elif m.group(2) == b"Groupable.inGroup":
                 groups.setdefault(s, []).append(o)
+            elif m.group(2) in LISTS:
+                listed.add(o)
             continue
         m = P.TYPE.match(line)
         if m:
@@ -224,16 +232,24 @@ def assign(files):
         while frontier:
             nxt = []
             for x in frontier:
-                through_control = x in control
+                if x in control:
+                    # A workspace's walk ends at a control-plane record. An app lists everything
+                    # it ever made or changed, in every workspace (hasCreated, hasUpdated), and an
+                    # account every profile: followed, those lists gave the workspace that owns
+                    # the apps the records of all the others that do not name a workspace
+                    # themselves (addresses, audit records, messages: 37,101 of the 38,148 records
+                    # dev's `jobli` was given, design 12.50). Each of them is reached from its own
+                    # workspace by its own edges.
+                    left_out += len(out_edges.get(x, ()))
+                    continue
                 for o in out_edges.get(x, ()):
                     if o in keep or o in refs:
                         continue
                     mine = belongs(o, ws)
                     if mine is False:
-                        # another workspace's. Reached through a control-plane record (an app's list of
-                        # everything it made, an account's profiles) it is not this workspace's business.
-                        # Otherwise a user or an app is copied as a leaf and a record is left behind.
-                        if through_control or o in groups or o in workspaces:
+                        # another workspace's: a user or an app is copied as a leaf, a group or a
+                        # workspace is left behind
+                        if o in groups or o in workspaces:
                             left_out += 1
                         else:
                             refs.add(o)
@@ -246,10 +262,31 @@ def assign(files):
         for x in refs:
             refs_of.setdefault(x, []).append(ws)
         stats[ws] = {"name": names.get(ws), "nodes": len(keep), "leaf_copies": len(refs), "left_out": left_out, "triples": 0}
+    # What only a control-plane record's list of workspace records reaches (LISTS), and that
+    # names no workspace: what is left of records long removed, still on an app's lists. No
+    # workspace keeps it. It is listed, and leaves the root namespace with the rest (`clean`).
+    # What a control-plane record points at by any other edge is its own (an old account
+    # record a device token names, the upload status of an app's photo) and stays where it is.
+    unowned = set(o for o in listed if not (o in where or o in control or o in workspaces or o in owner or o in groups))
+    frontier = list(unowned)
+    while frontier:
+        nxt = []
+        for x in frontier:
+            for o in out_edges.get(x, ()):
+                if o in where or o in unowned or o in control or o in workspaces or o in owner or o in groups:
+                    continue
+                unowned.add(o)
+                nxt.append(o)
+        frontier = nxt
     del out_edges
-    print("split: every workspace walked (%.0f s)" % (time.time() - start), flush=True)
+    # A record two workspaces both keep names neither and is reached from both. A few are
+    # (a trigger record of an event two workspaces saw); many means a walk has gone through
+    # something that lists other workspaces' records, as the apps' lists did.
+    shared = sum(1 for x, w in where.items() if len(w) > 1 and x not in control and x not in workspaces)
+    print("split: every workspace walked (%.0f s); %d records are kept by more than one workspace, %d by none" % (
+        time.time() - start, shared, len(unowned)), flush=True)
     return {"where": where, "refs_of": refs_of, "stats": stats, "workspaces": workspaces, "names": names, "control": control,
-            "typed": typed, "owner": owner}
+            "typed": typed, "owner": owner, "unowned": unowned, "shared": shared}
 
 
 def stage_split(c):
@@ -258,6 +295,13 @@ def stage_split(c):
     a = assign(files)
     where, refs_of, stats, workspaces, names, control, owner = (a[k] for k in (
         "where", "refs_of", "stats", "workspaces", "names", "control", "owner"))
+    # Before anything is written: more than a record in a thousand kept by two workspaces is
+    # not the data, it is the walk (it was 1.4% while the apps' lists were followed, 0.012%
+    # without). MIGRATE_ALLOW_SHARED=1 goes on regardless, for data looked at and found so.
+    kept = sum(1 for x in where if x not in control)
+    if a["shared"] > max(1000, kept // 1000) and not os.environ.get("MIGRATE_ALLOW_SHARED"):
+        raise SystemExit("split: %d of %d records are kept by more than one workspace: a workspace is being given other "
+                         "workspaces' records. Nothing was written. (MIGRATE_ALLOW_SHARED=1 to go on.)" % (a["shared"], kept))
     done = {e.get("name") for e in c.registry()}
     os.makedirs(os.path.join(WORK, "rdf"), exist_ok=True)
     outs = {ws: open(os.path.join(WORK, "rdf", "%x.rdf" % ws), "wb") for ws in workspaces if names.get(ws) not in done}
@@ -323,13 +367,17 @@ def stage_split(c):
     gone = sorted(x for x in where if x not in control)
     with open(os.path.join(WORK, "migrated.txt"), "w") as f:
         f.write("\n".join("%x" % x for x in gone))
+    with open(os.path.join(WORK, "unowned.txt"), "w") as f:
+        f.write("\n".join("%x" % x for x in sorted(a["unowned"])))
     orphans = len(set(owner) - set(where))
-    keep_state(split={"%x" % ws: v for ws, v in stats.items()}, to_remove=len(gone), already=sorted(n for n in done if n))
+    keep_state(split={"%x" % ws: v for ws, v in stats.items()}, to_remove=len(gone), already=sorted(n for n in done if n),
+               shared=a["shared"], unowned=len(a["unowned"]))
     big = sorted(stats.values(), key=lambda v: -v["triples"])[:6]
     print("split: %d workspaces to load, %d triples in all; the largest: %s" % (
         len(outs), sum(v["triples"] for v in stats.values()), ", ".join("%s %d" % (v["name"], v["triples"]) for v in big)))
-    print("split: %d records leave the root namespace afterwards; %d that name a workspace which is not there stay (%.0f s)" % (
-        len(gone), orphans, time.time() - start), flush=True)
+    print("split: %d records leave the root namespace afterwards, and %d more that no workspace keeps (what is left on the "
+          "apps' lists of records long removed); %d that name a workspace which is not there stay (%.0f s)" % (
+              len(gone), len(a["unowned"]), orphans, time.time() - start), flush=True)
 
 
 def send(c, ns, body, delete=False, attempts=40, name=None):
@@ -798,6 +846,11 @@ def stage_clean(c):
     if not state().get("verify"):
         raise SystemExit("clean: the workspaces have not been checked against the source (run `verify` first)")
     uids = open(os.path.join(WORK, "migrated.txt")).read().split()
+    unowned = os.path.join(WORK, "unowned.txt")
+    if os.path.exists(unowned):
+        # ... and what no workspace keeps (split). One list, so a run that stops goes on
+        # from the same batches.
+        uids = sorted(set(uids) | set(open(unowned).read().split()))
     keep_state(clean_started=True)
     ok = remove(c, uids, "clean")
     left = c.dql("{ all(func: has(dgraph.type)) { count(uid) } c(func: type(Candidate)) { count(uid) } j(func: type(Job)) { count(uid) } "
