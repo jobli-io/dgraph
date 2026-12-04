@@ -673,8 +673,16 @@ def migrate_root(c):
             photos += 1
     accounts = _rows(c, "{ q(func: type(UserAccount)) { uid } }", 0).get("q") or []
     rdf += ['<%s> <dgraph.type> "GlobalPhotoOwner" .' % a["uid"] for a in accounts]
-    if rdf:
-        c.mutate("\n".join(rdf), ns=0)
+    # a photo's image is its triple: a megabyte or so a request, not all of them in one
+    batch, size = [], 0
+    for line in rdf + [None]:
+        if line is None or (batch and size + len(line) > 1 << 20):
+            if batch:
+                c.mutate("\n".join(batch), ns=0)
+            batch, size = [], 0
+        if line is not None:
+            batch.append(line)
+            size += len(line) + 1
     return {"accounts": len(accounts), "apps": len(d.get("apps") or []), "apps that name an owner": named,
             "manifests": len(d.get("manifests") or []), "photos given the control plane's type": photos}
 

@@ -63,7 +63,9 @@ from spikelib import ROOT, Cluster
 # migration, say), beside the playground. It uses the same ports, so one runs at a time.
 NAME = os.environ.get("SPIKE_PLAYGROUND", "ux")
 HOME = os.path.join(ROOT, "run", NAME)
-SOURCE = os.path.join(ROOT, "run", "rj")
+# SPIKE_SOURCE: another cluster's folder to copy in place of the proof cluster's, for a
+# rehearsal from data in another state (run/rj-before-catalogue: before the catalogue's part)
+SOURCE = os.environ.get("SPIKE_SOURCE") or os.path.join(ROOT, "run", "rj")
 CLOSED = not os.environ.get("SPIKE_OPEN")
 FLAGS = (T.TARGET + (T.DOOR + T.SERVICES if CLOSED else "")
          + "; partition-new-predicates=true; partition-discovery=%s; partition-discovery-ttl=5s"

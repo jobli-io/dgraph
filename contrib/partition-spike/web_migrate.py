@@ -6,6 +6,12 @@ namespace, with one workspace also in a partition. A person who is in nine works
 would see nine rows on the selection page and get into one. This moves the rest, the way
 proof_real.stage_extract moved the first, for every workspace at once:
 
+  catalogue  before anything is exported: in the root namespace every app is given the name
+           of the workspace that owns it, and the photos of apps and manifests and the
+           accounts the control plane's types (catalogue.migrate_root). The export then
+           shows them as the control plane's, so the split leaves them where they are; run
+           after it, the photos would go to a workspace and be removed from the root with
+           it, which is what happened to dev (migrate_dev/README.md)
   export   the root namespace is exported
   split    one pass says which workspace each record is in (`inWorkspace`, or the groups it
            is in; what says nothing goes with the record that reaches it), a second writes
@@ -716,6 +722,66 @@ def remove(c, uids, label):
     return not still
 
 
+# What the catalogue's part writes, declared as the release's schema declares it, before it
+# is written. The schema of before the release (production's) declares none of it: an edge
+# written first is stored as a list, and the release's schema is then refused where it says
+# there is one; a size written first is stored as text.
+CATALOGUE_EDGES = "\n".join((
+    "GlobalPhoto.forResource: uid .",
+    "GlobalPhotoOwner.hasPhoto: uid .",
+    "IntegrationApp.ownerWorkspace: string @index(hash) .",
+    "GlobalPhoto.ownerWorkspace: string @index(hash) .",
+    "GlobalPhoto.fileName: string .",
+    "GlobalPhoto.fileSize: int @index(int) .",
+    "GlobalPhoto.hash: string .",
+    "GlobalPhoto.imageSmall: string .",
+    "GlobalPhoto.image: string .",
+))
+CATALOGUE_COUNTS = """{
+  apps(func: type(IntegrationApp)) { count(uid) }
+  owned(func: has(IntegrationApp.ownerWorkspace)) { count(uid) }
+  with_photo(func: type(IntegrationApp)) @filter(has(PhotoOwner.hasPhoto)) { count(uid) }
+  with_global_photo(func: type(IntegrationApp)) @filter(has(GlobalPhotoOwner.hasPhoto)) { count(uid) }
+  photos(func: type(GlobalPhoto)) { count(uid) }
+  accounts(func: type(UserAccount)) { count(uid) }
+  accounts_typed(func: type(UserAccount)) @filter(type(GlobalPhotoOwner)) { count(uid) }
+}"""
+
+
+def catalogue_counts(c):
+    d = c.dql(CATALOGUE_COUNTS, ns=0).get("data") or {}
+    return {k: (v[0].get("count") if v else 0) for k, v in d.items()}
+
+
+def stage_catalogue(c):
+    """The catalogue's part, in the root namespace, before the export. What it must leave:
+    every app that has a workspace names it, every app that has a photo has it as the control
+    plane's, every account has the control plane's type."""
+    done = state()
+    if done.get("export") or done.get("split"):
+        # the split has already said which workspace each photo goes to
+        raise SystemExit("catalogue: this run has exported already, and the catalogue's part goes before the export. "
+                         "For an alpha migrated without it, see migrate_dev/catalogue_fix.py")
+    before = catalogue_counts(c)
+    print("catalogue: before: %s" % json.dumps(before), flush=True)
+    r = c.alter(CATALOGUE_EDGES, ns=0)
+    if isinstance(r, dict) and r.get("errors"):
+        raise SystemExit("catalogue: the edges could not be declared: %s" % json.dumps(r["errors"])[:400])
+    wrote = K.migrate_root(c)
+    after = catalogue_counts(c)
+    print("catalogue: %s\ncatalogue: after:  %s" % (json.dumps(wrote), json.dumps(after)), flush=True)
+    short = []
+    if after["owned"] != wrote["apps that name an owner"]:
+        short.append("%d apps name an owner, %d were given one" % (after["owned"], wrote["apps that name an owner"]))
+    if after["with_global_photo"] != after["with_photo"]:
+        short.append("%d apps have a photo, %d have it as the control plane's" % (after["with_photo"], after["with_global_photo"]))
+    if after["accounts_typed"] != after["accounts"]:
+        short.append("%d accounts, %d with the control plane's type" % (after["accounts"], after["accounts_typed"]))
+    if short:
+        raise SystemExit("catalogue: not as it must be left: " + "; ".join(short))
+    keep_state(catalogue=dict(wrote, before=before, after=after))
+
+
 def stage_anchors(c):
     if not state().get("verify"):
         raise SystemExit("anchors: the workspaces have not been checked against the source (run `verify` first)")
@@ -740,7 +806,7 @@ def stage_clean(c):
     keep_state(clean=ok)
 
 
-STAGES = [("export", stage_export), ("split", stage_split), ("load", stage_load), ("verify", stage_verify),
+STAGES = [("catalogue", stage_catalogue), ("export", stage_export), ("split", stage_split), ("load", stage_load), ("verify", stage_verify),
           ("dangling", stage_dangling), ("signin", stage_signin), ("catprefs", stage_catprefs), ("anchors", stage_anchors),
           ("clean", stage_clean)]
 

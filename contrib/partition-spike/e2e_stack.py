@@ -28,6 +28,10 @@ Two arms, the same test code in both:
   python3 e2e_stack.py compare            # scenario by scenario, today against target
   python3 e2e_stack.py run target --real  # as `make test`: the real dev gateway, the tunnel, lambda
                                           # as dev has it and an automation service of its own
+  python3 e2e_stack.py run closed         # the closed target on this machine alone: ACL on, the
+                                          # stand-in gateway, -local (no dev gateway, no Firebase)
+  python3 e2e_stack.py run closed --real  # the closed target through the real dev gateway: needs
+                                          # `gcloud auth login` and `gcloud auth application-default login`
 
 What a run found is kept in .spike-cache/run/e2e-<arm>.json, with the suite's whole
 output beside it in e2e-<arm>.log.
@@ -138,20 +142,27 @@ class Stack:
         # SPIKE_SCHEMA: a schema to try in place of the checkout's, for a change that is
         # not yet in graph/.graphql (the lambda and the suite stay the checkout's)
         schema = open(os.environ.get("SPIKE_SCHEMA") or os.path.join(self.src, ".graphql")).read()
-        # the checkout names no key: this stack trusts what signs its tokens (proof_real.py)
-        schema = P.trusting_the_stack(schema)
+        # the checkout names no key: this stack trusts what signs its tokens. Here that is
+        # the shared key the stand-in gateway signs with (proof_real.py). In a real run it is
+        # the dev gateway, which since the release (2 Dec) signs RS256 under its own key and
+        # publishes the key set: the schema is pointed at that, as graph/Makefile points
+        # dev's (scripts/schema_auth.py). NOT RUN YET in this form: the last real run was on
+        # 1 Dec, while the gateway still signed with the shared key.
+        if REAL and not os.environ.get("SPIKE_REAL_HS256"):
+            import spike_rs256
+            schema = spike_rs256.schema_for(schema, REAL_GATEWAY + "/.well-known/jwks.json")
+        else:
+            schema = P.trusting_the_stack(schema)
         self.closed = self.arm == "closed"
         self.identity = self.operator = None
-        if self.closed and not REAL:
-            raise SystemExit("the closed arm runs with --real: its alpha is a container")
+        secret = None
+        if self.closed:
+            secret = os.path.join(RUN, "e2-acl-secret")
+            open(secret, "w").write(secrets.token_hex(16))
+            # two ACL users made for the run, each with a password made for it
+            self.identity = ("svc-lambda", secrets.token_hex(12))
+            self.operator = ("e2e-operator", secrets.token_hex(12))
         if REAL:
-            secret = None
-            if self.closed:
-                secret = os.path.join(RUN, "e2-acl-secret")
-                open(secret, "w").write(secrets.token_hex(16))
-                # two ACL users made for the run, each with a password made for it
-                self.identity = ("svc-lambda", secrets.token_hex(12))
-                self.operator = ("e2e-operator", secrets.token_hex(12))
             self.c = c = DockerCluster("e2", 520, NETWORK, flags=P.OFF, acl_secret=secret, extra_alpha_args=P.ALPHA_ARGS + [
                 "--graphql", "lambda-url=http://%s:8686/graphql-worker" % L.NAME
                 + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")])
@@ -170,10 +181,18 @@ class Stack:
                     gateway_admin=admin, identity=self.identity)
         else:
             # SPIKE_SHARE_COUNT=1: a list and the count of the same records answered by one query
+            # Closed without --real (4 Dec): the alpha is this machine's own process with ACL on,
+            # as the playground's is (web_stack.py), the stand-in gateway signs the tokens and
+            # the suite runs with -local. Nothing outside this machine is used: no dev gateway,
+            # no Firebase, no tunnel. What it does not cover is what only --real has: the real
+            # gateway's own behaviour and an automation service.
             self.c = c = Cluster("e2", 520, flags=P.OFF, extra_alpha_args=P.ALPHA_ARGS + [
-                "--graphql", P.LAMBDA + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")])
+                "--graphql", P.LAMBDA + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")]
+                + (["--acl", "secret-file=%s" % secret] if self.closed else []))
+            if self.closed:
+                c.security = "whitelist=127.0.0.1; anonymous=none"
             self.tap = L.Tap(c.alpha_http(0)).start()
-            L.start(bundle, self.as_caller)
+            L.start(bundle, self.as_caller, identity=self.identity)
         if self.closed:
             # nothing is answered without a credential: log in as the root guardian the alpha
             # starts with, and make the two users the run needs: lambda's, in the services'
@@ -206,6 +225,13 @@ class Stack:
         c.flags = self.flags
         if REAL:
             c.restart_alpha()
+        elif self.closed:
+            # the alpha again with its flags and the arguments it was started with (P.restart
+            # would put the proof cluster's in their place, without ACL)
+            c.stop_alpha(0)
+            c.start_alpha(0)
+            c.wait_healthy(0, timeout=300)
+            c.wait_ready(0, timeout=300)
         else:
             P.restart(c)
             c.wait_ready(0, timeout=300)
@@ -231,8 +257,13 @@ class Stack:
         else:
             args.append("-local")
         if self.arm in ("target", "closed"):
-            # the suite's own direct database calls are addressed to a workspace's partition
-            args += ["-partitions", "-jwt-secret=%s" % P.SECRET]
+            # the suite's own direct database calls are addressed to a workspace's partition.
+            # The key it signs a token of its own with is given only where the stack verifies
+            # with it: against the real gateway's key set such a token is refused, and the two
+            # scenarios that need one skip themselves without the key.
+            args += ["-partitions"]
+            if not REAL or os.environ.get("SPIKE_REAL_HS256"):
+                args += ["-jwt-secret=%s" % P.SECRET]
         if self.closed:
             # ... and made as a named operator, not with a token the suite signs for itself
             args += ["-acl-user=%s" % self.operator[0], "-acl-password=%s" % self.operator[1]]

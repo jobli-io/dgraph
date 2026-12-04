@@ -151,7 +151,9 @@ class Gateway(http.server.BaseHTTPRequestHandler):
     def token(self, body):
         args = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
         try:
-            args.update(json.loads(body or b"{}"))
+            sent = json.loads(body or b"{}")
+            if isinstance(sent, dict):        # a client may post `null` and give all of it in the address
+                args.update(sent)
         except ValueError:
             args.update(urllib.parse.parse_qsl(body.decode("utf-8", "replace")))
         try:
