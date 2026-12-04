@@ -2263,3 +2263,82 @@ type Line {
 		assert.NotEqual(t, "inWorkspace", pred, "the chat's cascade to the workspace is not handed on")
 	}
 }
+
+// A record that is a part of another (a form on an ad) is removed by whoever may
+// change the whole: with deleteAs: update, its delete is held to the other record's
+// update rule, not to its delete rule. Its update and query are as they were, and a
+// part declared without deleteAs is still held to the whole's delete rule.
+func TestCascadeAuth_DeleteAsUpdate(t *testing.T) {
+	const input = `
+type Ad @auth(
+  query:  { rule: """query ($sub: String!) { queryAd(filter: { reader: { eq: $sub } }) { __typename } }""" }
+  update: { rule: """query ($sub: String!) { queryAd(filter: { editor: { eq: $sub } }) { __typename } }""" }
+  delete: { rule: """query ($sub: String!) { queryAd(filter: { admin: { eq: $sub } }) { __typename } }""" }
+) {
+  reader: String @search(by: [hash])
+  editor: String @search(by: [hash])
+  admin: String @search(by: [hash])
+  forms: [Form] @hasInverse(field: forAd)
+  notes: [Remark] @hasInverse(field: onAd)
+}
+
+type Form {
+  name: String
+  forAd: Ad @cascadeAuth(operations: [query, update, delete], deleteAs: update, variableContext: parent, bidirectional: false)
+}
+
+type Remark {
+  body: String
+  onAd: Ad @cascadeAuth(operations: [query, update, delete], variableContext: parent, bidirectional: false)
+}
+`
+	s := buildSchema(t, input)
+	logAuthRules(t, s, "Form")
+
+	form := s.authRules["Form"]
+	require.NotNil(t, form)
+	require.NotNil(t, form.Rules)
+	require.NotNil(t, form.Rules.Delete, "a form's delete has a rule")
+	del := formatRuleNode(form.Rules.Delete, 0)
+	assert.Contains(t, del, "editor", "a form is removed by who may change the ad; rule:\n%s", del)
+	assert.NotContains(t, del, "admin", "not only by who may delete it; rule:\n%s", del)
+	assert.NotContains(t, del, "reader", "and not by who may only read it; rule:\n%s", del)
+
+	upd := formatRuleNode(form.Rules.Update, 0)
+	assert.Contains(t, upd, "editor", "its update is the ad's update, as before; rule:\n%s", upd)
+	qry := formatRuleNode(form.Rules.Query, 0)
+	assert.Contains(t, qry, "reader", "its query is the ad's query, as before; rule:\n%s", qry)
+
+	remark := s.authRules["Remark"]
+	require.NotNil(t, remark)
+	require.NotNil(t, remark.Rules)
+	other := formatRuleNode(remark.Rules.Delete, 0)
+	assert.Contains(t, other, "admin", "without deleteAs a part is held to the whole's delete rule; rule:\n%s", other)
+	assert.NotContains(t, other, "editor", "rule:\n%s", other)
+}
+
+func TestCascadeAuth_DeleteAs_IsChecked(t *testing.T) {
+	const schemaFor = `
+type Ad @auth(query: { rule: """query { queryAd { __typename } }""" }) {
+  title: String
+  forms: [Form] @hasInverse(field: forAd)
+}
+
+type Form {
+  name: String
+  forAd: Ad @cascadeAuth(%s)
+}
+`
+	// a delete may not be held to less than the right to change the record
+	_, err := NewHandler(fmt.Sprintf(schemaFor, "operations: [query, delete], deleteAs: query"), false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `deleteAs must be "update" or "delete"`)
+
+	// and it says nothing where the cascade does not cover delete
+	_, err = NewHandler(fmt.Sprintf(schemaFor, "operations: [query, update], deleteAs: update"), false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "operations does not list delete")
+
+	_, err = NewHandler(fmt.Sprintf(schemaFor, "deleteAs: update"), false)
+	require.NoError(t, err, "with no operations listed the cascade covers all of them")
+}

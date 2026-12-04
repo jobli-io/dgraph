@@ -44,6 +44,16 @@ import (
 // tenant asks (a billing run, a reconcile): such a caller is in no tenant, so there is
 // nothing to anchor the query to. The values are the schema author's, as a rule's are.
 //
+// A query for some of the callers found in a tenant is declared with who they are:
+//
+//	installedIn: [InstalledWorkspace] @discovery(claim: "sub", only: ["anonymous"],
+//	  query: "query ($azp: String!) { queryWorkspace @cascade { name apps(filter: { clientId: { eq: $azp } }) { id } } }")
+//
+// It is run where its caller is found, as any other, and answers only a caller whose
+// token carries that claim with one of the values listed: here an application asking
+// as itself where it is installed, and not a person signed in through it, who would
+// otherwise be told of every workspace the application is in.
+//
 // Checked when the schema is loaded:
 //
 //   - it is one query of the records of one stored type, in the tenant plane
@@ -72,6 +82,30 @@ type DiscoveryQuery struct {
 	// query run where its caller is found.
 	EverywhereClaim string
 	Everywhere      []string
+	// OnlyClaim and Only say, of a query run where its caller is found, which claim of
+	// the caller's token admits to it and with which values. Both are empty for a query
+	// that answers anyone found.
+	OnlyClaim string
+	Only      []string
+}
+
+// Refuses reports whether a query that answers only some of the callers found is not
+// for a caller with these verified claims. A claim that is absent, empty or not a
+// string is refused.
+func (dq *DiscoveryQuery) Refuses(claims map[string]interface{}) bool {
+	if dq == nil || dq.OnlyClaim == "" {
+		return false
+	}
+	held, ok := claims[dq.OnlyClaim].(string)
+	if !ok || held == "" {
+		return true
+	}
+	for _, v := range dq.Only {
+		if v == held {
+			return false
+		}
+	}
+	return true
 }
 
 // RunsEverywhere reports whether the query is run in every tenant, for the callers
@@ -184,14 +218,24 @@ func parseDiscoveryQuery(sch *schema, fld *ast.FieldDefinition, dir *ast.Directi
 	sort.Strings(dq.Args)
 	sort.Strings(dq.Claims)
 
-	if claim := dir.Arguments.ForName("claim"); claim != nil && claim.Value != nil {
-		dq.EverywhereClaim = strings.TrimSpace(claim.Value.Raw)
-		if list := dir.Arguments.ForName("everywhere"); list != nil && list.Value != nil {
+	// the arguments are checked where the directive is (discoveryDirectiveValidation):
+	// a claim comes with the values of one of the two lists
+	values := func(name string) []string {
+		var out []string
+		if list := dir.Arguments.ForName(name); list != nil && list.Value != nil {
 			for _, v := range list.Value.Children {
 				if v.Value != nil {
-					dq.Everywhere = append(dq.Everywhere, v.Value.Raw)
+					out = append(out, v.Value.Raw)
 				}
 			}
+		}
+		return out
+	}
+	if claim := dir.Arguments.ForName("claim"); claim != nil && claim.Value != nil {
+		if only := values("only"); len(only) > 0 {
+			dq.OnlyClaim, dq.Only = strings.TrimSpace(claim.Value.Raw), only
+		} else {
+			dq.EverywhereClaim, dq.Everywhere = strings.TrimSpace(claim.Value.Raw), values("everywhere")
 		}
 	}
 	if !dq.RunsEverywhere() && !anchored(sch.schema, of, root, false, dq.Claims) {

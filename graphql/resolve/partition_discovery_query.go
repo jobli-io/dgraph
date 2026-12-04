@@ -32,6 +32,10 @@ import (
 // with one of the values it lists: a job of the deployment's own that goes over all of
 // them. Anyone else is answered with nothing.
 //
+// A query declared with `only` is run where its caller is found, and only for a caller
+// whose token carries the claim its declaration names with one of the values it lists
+// (an application asking as itself, say, and not a person signed in through it).
+//
 // Where the caller is found does not depend on the tenant the request names: the
 // answer is the same from inside a tenant as from outside any. Where every tenant
 // shares one namespace, that namespace is the one place.
@@ -84,6 +88,10 @@ func (dr *declaredDiscoveryResolver) Resolve(ctx context.Context, q schema.Query
 
 	if dq.RunsEverywhere() && !dq.Admits(claims.AuthVariables) {
 		// a query for the deployment's own clients, and this caller is not one of them
+		return empty()
+	}
+	if dq.Refuses(claims.AuthVariables) {
+		// a query for some of the callers found in a tenant, and this one is another
 		return empty()
 	}
 

@@ -38,6 +38,20 @@ type CascadeAuthFieldConfig struct {
 	// cascade auth applies to this edge. If evaluated negatively, the edge's
 	// cascade rule is pruned.
 	Rule string
+	// DeleteAs names the rule of the record this field points to that a delete of
+	// the record holding the field is held to: "update", for a record that is a part
+	// of the other (a form on an ad), so that who may change the whole may remove the
+	// part. Empty or "delete": the other record's own delete rule, as without it.
+	DeleteAs string
+}
+
+// AuthorityOp returns the operation whose rule the record this field points to
+// lends, for op on the record holding the field.
+func (cfg *CascadeAuthFieldConfig) AuthorityOp(op string) string {
+	if cfg != nil && op == "delete" && cfg.DeleteAs != "" {
+		return cfg.DeleteAs
+	}
+	return op
 }
 
 // CascadeAuthPolicyConfig holds the parsed @cascadeAuthPolicy directive for a type.
@@ -94,6 +108,9 @@ func (fd *fieldDefinition) CascadeAuthConfig() *CascadeAuthFieldConfig {
 	}
 	if v := dir.Arguments.ForName("rule"); v != nil {
 		cfg.Rule = v.Value.Raw
+	}
+	if v := dir.Arguments.ForName("deleteAs"); v != nil {
+		cfg.DeleteAs = v.Value.Raw
 	}
 	return cfg
 }

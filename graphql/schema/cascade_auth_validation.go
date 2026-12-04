@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dgraph-io/dgraph/v25/x"
 	"github.com/dgraph-io/gqlparser/v2/ast"
 	"github.com/dgraph-io/gqlparser/v2/gqlerror"
-	"github.com/dgraph-io/dgraph/v25/x"
 )
 
 // cascadeAuthDirectiveValidation validates the @cascadeAuth directive.
@@ -162,6 +162,31 @@ func cascadeAuthDirectiveValidation(sch *ast.Schema,
 			return []*gqlerror.Error{gqlerror.ErrorPosf(dir.Position,
 				`Type %s; Field %s: @cascadeAuth strategy must be "FORWARD", "REVERSE", or "AUTO", got %q`,
 				typ.Name, field.Name, st)}
+		}
+	}
+
+	// Validate deleteAs: the rule a delete is held to is the authority's for delete or
+	// for update, nothing weaker, and it means something only where the cascade covers
+	// delete at all.
+	if daArg := dir.Arguments.ForName("deleteAs"); daArg != nil && daArg.Value.Raw != "" {
+		da := daArg.Value.Raw
+		if da != "update" && da != "delete" {
+			return []*gqlerror.Error{gqlerror.ErrorPosf(dir.Position,
+				`Type %s; Field %s: @cascadeAuth deleteAs must be "update" or "delete", got %q`,
+				typ.Name, field.Name, da)}
+		}
+		if opsArg := dir.Arguments.ForName("operations"); opsArg != nil {
+			covers := false
+			for _, item := range opsArg.Value.Children {
+				if item.Value.Raw == "delete" {
+					covers = true
+				}
+			}
+			if !covers {
+				return []*gqlerror.Error{gqlerror.ErrorPosf(dir.Position,
+					"Type %s; Field %s: @cascadeAuth deleteAs says which rule a delete is held to, "+
+						"and operations does not list delete", typ.Name, field.Name)}
+			}
 		}
 	}
 

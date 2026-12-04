@@ -4335,6 +4335,10 @@ func getTransformValue(
 //     schema handles removals (e.g., `remove.tags` for removing tags from a list).
 //   - `uuid()`: A function that generates a new UUID string.
 //   - `sha256(s)`: A function that computes the SHA256 hash of a given string.
+//   - `number(v)`: The number a value of the input stands for. A number sent in a
+//     request's variables reaches an expression as it was written (json.Number), which
+//     expr-lang will not compare with a number: `rawInput.size >= 0` fails on it.
+//     `number(rawInput.size) >= 0` compares it whichever way it was sent.
 //
 // ExprFuncs holds the built-in helper functions shared across all expression directives
 // (@default, @transform, @validate, @cascadeDelete, @postValidate). Embed this struct
@@ -4343,6 +4347,7 @@ func getTransformValue(
 type ExprFuncs struct {
 	UUID              func() string                                                                        `expr:"uuid"`
 	Sha256            func(string) string                                                                  `expr:"sha256"`
+	Number            func(interface{}) (float64, error)                                                   `expr:"number"`
 	GenerateEmbedding func(string, string, string, map[string]any) []float32                               `expr:"generateEmbedding"`
 	CallLambda        func(string, map[string]interface{}) (interface{}, error)                            `expr:"callLambda"`
 	MapDiff           func(map[string]interface{}, map[string]interface{}) (map[string]interface{}, error) `expr:"mapDiff"`
@@ -4383,6 +4388,37 @@ func (e *ExprErrors) Error() string {
 // ExprError is retained as a type alias for backward compatibility.
 type ExprError = ExprErrors
 
+// exprNumber is number(v) of the expressions: the number v stands for, however the
+// request carried it. A number in a request's variables is decoded as json.Number, one
+// written in the request's text as an integer or a float, and expr-lang compares only
+// the last two with a number. Anything that is not a number is an error, so a check
+// written with it fails closed.
+func exprNumber(v interface{}) (float64, error) {
+	switch n := v.(type) {
+	case json.Number:
+		return n.Float64()
+	case float64:
+		return n, nil
+	case float32:
+		return float64(n), nil
+	case int:
+		return float64(n), nil
+	case int32:
+		return float64(n), nil
+	case int64:
+		return float64(n), nil
+	case uint:
+		return float64(n), nil
+	case uint32:
+		return float64(n), nil
+	case uint64:
+		return float64(n), nil
+	case string:
+		return strconv.ParseFloat(strings.TrimSpace(n), 64)
+	}
+	return 0, fmt.Errorf("number(): %T is not a number", v)
+}
+
 // NewExprFuncs returns the built-in helper function set wired to the given auth context.
 // Pass the returned value as the ExprFuncs embedded field when constructing any
 // expression environment struct (exprEvaluationContext, postValidateEnv, etc.).
@@ -4390,6 +4426,7 @@ func NewExprFuncs(auth AuthCtx) ExprFuncs {
 	return ExprFuncs{
 		UUID:   uuid.NewString,
 		Sha256: hashSHA256,
+		Number: exprNumber,
 		GenerateEmbedding: func(provider string, modelName string, textToEmbed string, parameters map[string]any) (vector []float32) {
 			vector, _ = generateEmbedding(provider, modelName, textToEmbed, parameters)
 			return

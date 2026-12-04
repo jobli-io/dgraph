@@ -21,7 +21,10 @@ package schema
 // For update mutations new contains only the fields that actually changed.
 
 import (
+	"encoding/json"
 	"testing"
+
+	"github.com/expr-lang/expr"
 
 	"github.com/dgraph-io/dgraph/v25/x"
 	"github.com/stretchr/testify/assert"
@@ -319,4 +322,51 @@ func TestGetDefaultValue_TypedNilExprResult_ReturnedAsNil(t *testing.T) {
 	// A nil expr result must be returned as untyped nil, not a typed-nil interface.
 	assert.Nil(t, val,
 		"typed nil from @default expr must be normalised to untyped nil so the caller's `value != nil` guard works")
+}
+
+// ── number() ──────────────────────────────────────────────────────────────────
+
+// A number sent in a request's variables reaches an expression as json.Number, which
+// expr-lang will not compare with a number; number() compares it however it was sent.
+func TestExprFuncs_NumberComparesANumberHoweverItWasSent(t *testing.T) {
+	const check = `rawInput?.fileSize == nil || number(rawInput.fileSize) >= 0`
+	run := func(src string, size interface{}) (interface{}, error) {
+		raw := sm()
+		if size != nil {
+			raw = sm("fileSize", size)
+		}
+		ctx := mkCtx(raw, nil, raw)
+		prog, err := expr.Compile(src, expr.Env(ctx.As()))
+		require.NoError(t, err)
+		return expr.Run(prog, ctx.As())
+	}
+
+	// the comparison as it was first written fails on a number from the variables
+	_, err := run(`rawInput?.fileSize == nil || rawInput.fileSize >= 0`, json.Number("1234"))
+	require.Error(t, err, "json.Number is not compared with a number")
+
+	for name, c := range map[string]struct {
+		size interface{}
+		want bool
+	}{
+		"from the variables":            {json.Number("1234"), true},
+		"from the variables, zero":      {json.Number("0"), true},
+		"from the variables, negative":  {json.Number("-1"), false},
+		"written in the request":        {int64(1234), true},
+		"written in the request, minus": {int64(-5), false},
+		"a float":                       {float64(12.5), true},
+		"not given":                     {nil, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := run(check, c.size)
+			require.NoError(t, err)
+			assert.Equal(t, c.want, got)
+		})
+	}
+
+	// what is not a number fails the check, it does not pass it
+	_, err = run(check, []interface{}{"x"})
+	require.Error(t, err)
+	_, err = run(check, "many")
+	require.Error(t, err)
 }

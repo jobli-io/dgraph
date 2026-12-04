@@ -252,7 +252,10 @@ func expandCascadeAuth(sch *schema, authRules map[string]*TypeAuth, authRulesOwn
 					continue
 				}
 				// At depth=0 the immediate child IS the outermost queried child.
-				ruleNode, err := buildCascadeRule(edge, childTypeName, childTypeName, op, incomingEdges,
+				// The rule asked of the authority is the one for op, unless the edge
+				// says a delete here is a change of the authority (deleteAs): then it
+				// is the authority's whole update rule, its own cascades included.
+				ruleNode, err := buildCascadeRule(edge, childTypeName, childTypeName, edge.cfg.AuthorityOp(op), incomingEdges,
 					authRulesForCascade, make(map[string]bool), 0, sch)
 				if err != nil {
 					return err

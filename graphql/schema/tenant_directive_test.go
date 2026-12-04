@@ -542,6 +542,54 @@ func TestADeclaredDiscoveryQuery(t *testing.T) {
 		})
 	}
 
+	t.Run("for some of the callers found in a tenant", func(t *testing.T) {
+		// run where its caller is found, so anchored as any other; it says which of them it answers
+		anchoredQuery := strings.ReplaceAll(good, "\n", " ")
+		sch, err := load(`type Query { discoverWorkspaces(status: String): [DiscoveredWorkspace] @discovery(claim: "sub", only: ["anonymous"], query: "` + anchoredQuery + `") }`)
+		require.NoError(t, err)
+		dq := sch.DiscoveryQuery("discoverWorkspaces")
+		require.NotNil(t, dq)
+		require.False(t, dq.RunsEverywhere(), "it is not run in every tenant")
+		require.Equal(t, "sub", dq.OnlyClaim)
+		require.Equal(t, []string{"anonymous"}, dq.Only)
+
+		require.False(t, dq.Refuses(map[string]interface{}{"sub": "anonymous", "azp": "an-app"}), "an application asking as itself")
+		require.True(t, dq.Refuses(map[string]interface{}{"sub": "a-person", "azp": "an-app"}), "a person signed in through it")
+		require.True(t, dq.Refuses(map[string]interface{}{"azp": "anonymous"}), "the value under another claim")
+		require.True(t, dq.Refuses(map[string]interface{}{"sub": ""}), "an empty claim")
+		require.True(t, dq.Refuses(map[string]interface{}{"sub": []interface{}{"anonymous"}}), "a claim that is not a string")
+		require.True(t, dq.Refuses(nil))
+
+		// a query that names nobody refuses nobody
+		sch, err = load(`type Query { discoverWorkspaces(status: String): [DiscoveredWorkspace] @discovery(query: "` + anchoredQuery + `") }`)
+		require.NoError(t, err)
+		require.False(t, sch.DiscoveryQuery("discoverWorkspaces").Refuses(map[string]interface{}{"sub": "a-person"}))
+	})
+
+	for name, c := range map[string]struct{ schema, want string }{
+		"only needs the claim it is about": {
+			`type Query { mine: [DiscoveredWorkspace] @discovery(only: ["anonymous"], query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
+			"give both"},
+		"an empty list of them says nobody": {
+			`type Query { mine: [DiscoveredWorkspace] @discovery(claim: "sub", only: [], query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
+			"give both"},
+		"an empty value of them would admit a token without the claim": {
+			`type Query { mine: [DiscoveredWorkspace] @discovery(claim: "sub", only: [""], query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
+			"an empty value"},
+		"it is one or the other": {
+			`type Query { mine: [DiscoveredWorkspace] @discovery(claim: "sub", only: ["anonymous"], everywhere: ["the-system"], query: "query ($email: String!) { queryWorkspace @cascade { name title members(filter: { email: { eq: $email } }) { status } } }") }`,
+			"not both"},
+		"naming who it answers does not anchor it": {
+			`type Query { mine: [DiscoveredWorkspace] @discovery(claim: "sub", only: ["anonymous"], query: "query { queryWorkspace { name title members { status } } }") }`,
+			"not anchored to the caller"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(c.schema)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), c.want)
+		})
+	}
+
 	t.Run("only a field of Query declares one", func(t *testing.T) {
 		_, err := load(`type Other { id: ID! x: String @discovery(query: "query { queryWorkspace { name } }") }`)
 		require.Error(t, err)

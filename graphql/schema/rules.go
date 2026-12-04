@@ -2152,24 +2152,35 @@ func discoveryDirectiveValidation(sch *ast.Schema, typ *ast.Definition, field *a
 			"Type %s; Field %s: @discovery needs the query to run in each tenant the caller is found in.",
 			typ.Name, field.Name)}
 	}
-	// claim and everywhere go together: who the query is run in every tenant for
-	claim, everywhere := dir.Arguments.ForName("claim"), dir.Arguments.ForName("everywhere")
-	if claim == nil && everywhere == nil {
+	// claim goes with everywhere or with only: who the query is run in every tenant for,
+	// or who, of the callers found in a tenant, it answers
+	claim, everywhere, only := dir.Arguments.ForName("claim"), dir.Arguments.ForName("everywhere"), dir.Arguments.ForName("only")
+	if claim == nil && everywhere == nil && only == nil {
 		return nil
 	}
-	if claim == nil || claim.Value == nil || strings.TrimSpace(claim.Value.Raw) == "" ||
-		everywhere == nil || everywhere.Value == nil || len(everywhere.Value.Children) == 0 {
+	if everywhere != nil && only != nil {
 		return gqlerror.List{gqlerror.ErrorPosf(dir.Position,
-			"Type %s; Field %s: @discovery(claim: ..., everywhere: [...]) runs the query in every tenant for a caller "+
-				"whose claim is one of the values listed: give both, the claim's name and at least one value.",
+			"Type %s; Field %s: @discovery runs the query in every tenant for the callers listed (everywhere), or where "+
+				"its caller is found for the callers listed (only): not both.",
 			typ.Name, field.Name)}
 	}
-	for _, v := range everywhere.Value.Children {
+	list, name, does := everywhere, "everywhere", "runs the query in every tenant for a caller"
+	if only != nil {
+		list, name, does = only, "only", "answers, of the callers found in a tenant, a caller"
+	}
+	if claim == nil || claim.Value == nil || strings.TrimSpace(claim.Value.Raw) == "" ||
+		list == nil || list.Value == nil || len(list.Value.Children) == 0 {
+		return gqlerror.List{gqlerror.ErrorPosf(dir.Position,
+			"Type %s; Field %s: @discovery(claim: ..., %s: [...]) %s "+
+				"whose claim is one of the values listed: give both, the claim's name and at least one value.",
+			typ.Name, field.Name, name, does)}
+	}
+	for _, v := range list.Value.Children {
 		if v.Value == nil || strings.TrimSpace(v.Value.Raw) == "" {
 			return gqlerror.List{gqlerror.ErrorPosf(dir.Position,
-				"Type %s; Field %s: @discovery(everywhere: [...]) lists the values of the claim %s it is run for: "+
+				"Type %s; Field %s: @discovery(%s: [...]) lists the values of the claim %s it is for: "+
 					"an empty value would let in a caller whose token has no such claim.",
-				typ.Name, field.Name, claim.Value.Raw)}
+				typ.Name, field.Name, name, claim.Value.Raw)}
 		}
 	}
 	return nil

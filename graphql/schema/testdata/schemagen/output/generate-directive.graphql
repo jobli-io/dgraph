@@ -253,7 +253,7 @@ input FilterMetadata { lookup: LookupStrategy }
 enum DateTimeGranularity { year quarter month fortnight week day hour }
 type GroupByKeyValue { path: String! value: String }
 input InterfaceMergePolicy { interface: String! merge: String! operations: [CascadeAuthOperation!] }
-directive @cascadeAuth(operations: [CascadeAuthOperation!], depth: Int, bidirectional: Boolean, variableContext: CascadeAuthVariableContext, interfaceOnly: Boolean, strategy: CascadeAuthStrategy, rule: String) on FIELD_DEFINITION
+directive @cascadeAuth(operations: [CascadeAuthOperation!], depth: Int, bidirectional: Boolean, variableContext: CascadeAuthVariableContext, interfaceOnly: Boolean, strategy: CascadeAuthStrategy, rule: String, deleteAs: CascadeAuthOperation) on FIELD_DEFINITION
 directive @cascadeAuthPolicy(aggregation: String, skipBidirectional: Boolean, skip: Boolean, rule: String) on OBJECT | INTERFACE
 directive @bypassAuth(except: [String!], if: String) on FIELD_DEFINITION
 
@@ -265,7 +265,7 @@ directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
 directive @foundBy(claim: String!) on FIELD_DEFINITION
-directive @discovery(query: String!, claim: String, everywhere: [String!]) on FIELD_DEFINITION
+directive @discovery(query: String!, claim: String, everywhere: [String!], only: [String!]) on FIELD_DEFINITION
 directive @oldValue(fields: [String!], first: Int, sort: String) on FIELD_DEFINITION
 directive @withSubscription on OBJECT | INTERFACE | FIELD_DEFINITION
 directive @secret(field: String!, pred: String) on OBJECT | INTERFACE
