@@ -13,6 +13,7 @@ against what the migration wrote for the workspace (PROBE_STATE, its state.json 
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import urllib.error
@@ -21,6 +22,10 @@ import urllib.request
 
 API = os.environ.get("PROBE_API", "https://api.dev.jobli.io")
 PROJECT = os.environ.get("PROBE_PROJECT", "joblidev")
+APP = os.environ.get("PROBE_APP", "https://app.dev.jobli.io")
+# the job board app: the client the public job-ads pages sign in as, and where its secret is
+BOARD_CLIENT = os.environ.get("PROBE_BOARD_CLIENT", "jobli-jobboard")
+BOARD_SECRET = os.environ.get("PROBE_BOARD_SECRET", "dev-jobboard-client-secret")
 WS = sys.argv[1] if len(sys.argv) > 1 else "dc98a028"
 OTHER = sys.argv[2] if len(sys.argv) > 2 else "shared-test"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -60,14 +65,32 @@ def http(method, path, body=None, headers=None, form=False):
             return e.code, {"raw": raw.decode(errors="replace")[:200]}
 
 
-def system_token():
-    secret = subprocess.run(["gcloud", "secrets", "versions", "access", "latest", "--secret=jobli_system_client_secret",
+def client_token(client_id, secret_name):
+    secret = subprocess.run(["gcloud", "secrets", "versions", "access", "latest", "--secret=%s" % secret_name,
                              "--project=%s" % PROJECT], capture_output=True, text=True, check=True).stdout.strip()
-    code, body = http("POST", "/oauth/token", {"grant_type": "client_credentials", "client_id": "jobli-system",
+    code, body = http("POST", "/oauth/token", {"grant_type": "client_credentials", "client_id": client_id,
                                                "client_secret": secret}, form=True)
     if code != 200 or not body.get("access_token"):
-        raise SystemExit("no token for jobli-system: HTTP %s %s" % (code, str(body)[:200]))
+        raise SystemExit("no token for %s: HTTP %s %s" % (client_id, code, str(body)[:200]))
     return body["access_token"]
+
+
+def system_token():
+    return client_token("jobli-system", "jobli_system_client_secret")
+
+
+def public_page(path):
+    """A page of the web app that has no user: its status, and whether the server gave it
+    the app client's token (it does only where it found the workspace and the app in it)."""
+    req = urllib.request.Request(APP + path, headers={"Accept": "text/html"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            status, html = r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as err:
+        return err.code, False
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    props = (json.loads(m.group(1)).get("props") or {}).get("pageProps") if m else None
+    return status, bool(props and props.get("access_token"))
 
 
 def gql(token, doc, variables=None, ws=None, user=None):
@@ -175,7 +198,29 @@ def main():
     info("system client acting for a person nobody has heard of",
          "rows %d (by design: the system client's own reach)" % len(rows))
 
-    req = urllib.request.Request("https://app.dev.jobli.io/login", method="GET")
+    # An app client with no person (the public job-ads pages): it is told the workspaces its
+    # app is installed in and no other, and the system client, which is no installed app, none.
+    board = client_token(BOARD_CLIENT, BOARD_SECRET)
+    doc = "query ($id: [ID!]) { discoverInstalledWorkspaces(id: $id) { id name } }"
+    d, e = gql(board, doc)
+    installed = [w for w in (d or {}).get("discoverInstalledWorkspaces") or [] if w]
+    note("an app client lists the workspaces its app is installed in", len(installed) > 0 and not e,
+         "%d workspaces%s" % (len(installed), "; errors: " + short(e) if e else ""))
+    if installed:
+        one = installed[0]
+        d, e = gql(board, doc, {"id": [one["id"]]})
+        got = [w for w in (d or {}).get("discoverInstalledWorkspaces") or [] if w]
+        note("... and finds one of them by its ID", len(got) == 1 and got[0]["name"] == one["name"] and not e,
+             "%d row(s)%s" % (len(got), "; errors: " + short(e) if e else ""))
+        d, e = gql(tok, doc, {"id": [one["id"]]})
+        got = [w for w in (d or {}).get("discoverInstalledWorkspaces") or [] if w]
+        note("... which the system client is not told", len(got) == 0,
+             "%d row(s)%s" % (len(got), "; errors: " + short(e) if e else ""))
+        status, has_token = public_page("/job-ads/list/%s" % one["id"])
+        note("the public job-ads page of that workspace loads its ads", status == 200 and has_token,
+             "HTTP %s, the page %s the app's token" % (status, "has" if has_token else "was not given"))
+
+    req = urllib.request.Request(APP + "/login", method="GET")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             app = r.status
