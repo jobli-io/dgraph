@@ -24,6 +24,7 @@ substitutions:
   # `vectors`: only these predicates (comma separated); 1: their index is taken off, the
   # vectors written with none, the index put back and built once (web_migrate.py, vector_index)
   _VECTOR_PREDS: ""
+  _VECTOR_SKIP: ""
   _VECTOR_REINDEX: ""
   # `clean`: how many batches in flight (8 if empty)
   _CLEAN_THREADS: ""
@@ -47,6 +48,7 @@ steps:
       - _VECTOR_ORDER=$_VECTOR_ORDER
       - _VECTOR_BATCH=$_VECTOR_BATCH
       - _VECTOR_PREDS=$_VECTOR_PREDS
+      - _VECTOR_SKIP=$_VECTOR_SKIP
       - _VECTOR_REINDEX=$_VECTOR_REINDEX
       - _CLEAN_THREADS=$_CLEAN_THREADS
     args: ["-c", "[ -n \"$_RUN\" ] || { echo 'set _RUN'; exit 1; }; bash migrate_dev/run.sh $_STAGES"]

@@ -1087,7 +1087,8 @@ def stage_vectors(c, live=False):
     a record given a newer embedding since the workspace began to serve keeps it. So the
     stage can be stopped and run again at any time.
 
-    MIGRATE_VECTOR_PREDS: only these predicates (comma separated).
+    MIGRATE_VECTOR_PREDS: only these predicates (comma separated). MIGRATE_VECTOR_SKIP: all
+    but these.
 
     MIGRATE_VECTOR_REINDEX=1: the index of the predicates written is taken off first and put
     back, and built once, at the end (vector_index). While a write goes into an HNSW index
@@ -1111,6 +1112,9 @@ def stage_vectors(c, live=False):
         if [x for x in named if x not in preds]:
             raise SystemExit("vectors: not a vector predicate of the schema: %s" % ", ".join(x for x in named if x not in preds))
         preds = [x for x in preds if x in named]
+    left = [x for x in os.environ.get("MIGRATE_VECTOR_SKIP", "").split(",") if x]
+    if left:  # every vector predicate but these (ones already done)
+        preds, named = [x for x in preds if x not in left], left
     reindex = os.environ.get("MIGRATE_VECTOR_REINDEX", "") == "1"
     if reindex:
         vector_index(c, live, preds, on=False)
