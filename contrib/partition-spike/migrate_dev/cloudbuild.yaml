@@ -18,6 +18,11 @@ substitutions:
   _DEFER_VECTORS: ""
   # how many batches `load` has in flight (8 if empty)
   _LOAD_THREADS: ""
+  # `vectors`: the predicates to write first, comma separated, and how many vectors to a batch (50)
+  _VECTOR_ORDER: ""
+  _VECTOR_BATCH: ""
+  # `clean`: how many batches in flight (8 if empty)
+  _CLEAN_THREADS: ""
 options:
   pool:
     name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
@@ -35,4 +40,7 @@ steps:
       - _RUN=$_RUN
       - MIGRATE_DEFER_VECTORS=$_DEFER_VECTORS
       - _LOAD_THREADS=$_LOAD_THREADS
+      - _VECTOR_ORDER=$_VECTOR_ORDER
+      - _VECTOR_BATCH=$_VECTOR_BATCH
+      - _CLEAN_THREADS=$_CLEAN_THREADS
     args: ["-c", "[ -n \"$_RUN\" ] || { echo 'set _RUN'; exit 1; }; bash migrate_dev/run.sh $_STAGES"]

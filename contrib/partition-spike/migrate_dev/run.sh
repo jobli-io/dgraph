@@ -66,6 +66,9 @@ export MIGRATE_WORK="$WORK"
 # an empty MIGRATE_DEFER_VECTORS is the same as unset; the threads only if given
 [ -n "${MIGRATE_DEFER_VECTORS:-}" ] || unset MIGRATE_DEFER_VECTORS
 [ -z "${_LOAD_THREADS:-}" ] || export MIGRATE_LOAD_THREADS="${_LOAD_THREADS}"
+[ -z "${_VECTOR_ORDER:-}" ] || export MIGRATE_VECTOR_ORDER="${_VECTOR_ORDER}"
+[ -z "${_VECTOR_BATCH:-}" ] || export MIGRATE_VECTOR_BATCH="${_VECTOR_BATCH}"
+[ -z "${_CLEAN_THREADS:-}" ] || export MIGRATE_CLEAN_THREADS="${_CLEAN_THREADS}"
 # the alpha writes its export to the bucket as it writes its backups (the same credentials)
 export MIGRATE_EXPORT_DEST="s3://storage.googleapis.com/${_BUCKET}/${EXPORT}?secure=true"
 export MIGRATE_EXPORT_FETCH="gs://${_BUCKET}/${EXPORT}"
