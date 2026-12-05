@@ -18,7 +18,7 @@ options:
   pool:
     name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
   substitutionOption: ALLOW_LOOSE
-timeout: 14400s
+timeout: 86400s
 steps:
   - id: migrate
     name: gcr.io/google.com/cloudsdktool/cloud-sdk

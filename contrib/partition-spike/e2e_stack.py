@@ -87,7 +87,10 @@ FIREBASE_ADMIN = "authserver@adept-bastion-283602.iam.gserviceaccount.com"     #
 
 DISCOVERY = os.environ.get("SPIKE_DISCOVERY") or "declared"
 GRAPH = os.path.join(P.JOBLI, "graph")
-DEV = os.path.join(P.ROOT, "run", "graph-dev")           # origin/dev, checked out for the today arm
+# The today arm's source: origin/dev, or the ref SPIKE_TODAY_REF names (origin/prod, to try
+# production's schema and lambda on a new engine before production gets it).
+TODAY_REF = os.environ.get("SPIKE_TODAY_REF", "origin/dev")
+DEV = os.path.join(P.ROOT, "run", "graph-" + TODAY_REF.split("/")[-1])   # checked out for the today arm
 RUN = os.path.join(P.ROOT, "run")
 ARMS = {
     # arm: (where the schema and the lambda come from, alpha flags, lambda's DQL as the caller)
@@ -113,11 +116,12 @@ def sh(args, cwd=None, check=True):
 
 
 def dev_checkout():
-    """graph at origin/dev as this machine has it, beside the cache: the schema and lambda of today."""
+    """graph at origin/dev (or SPIKE_TODAY_REF) as this machine has it, beside the cache: the
+    schema and lambda of today."""
     if not os.path.isdir(DEV):
-        sh(["git", "-C", GRAPH, "worktree", "add", "--detach", DEV, "origin/dev"])
+        sh(["git", "-C", GRAPH, "worktree", "add", "--detach", DEV, TODAY_REF])
     else:
-        sh(["git", "-C", DEV, "checkout", "--detach", "origin/dev"])
+        sh(["git", "-C", DEV, "checkout", "--detach", TODAY_REF])
     modules = os.path.join(DEV, "lambda", "node_modules")
     if not os.path.exists(modules):
         os.symlink(os.path.join(GRAPH, "lambda", "node_modules"), modules)
@@ -137,7 +141,7 @@ class Stack:
 
     def __enter__(self):
         if self.src == DEV:
-            print("today is origin/dev at: %s" % dev_checkout())
+            print("today is %s at: %s" % (TODAY_REF, dev_checkout()))
         bundle = L.build(os.path.join(self.src, "lambda"), os.path.join(RUN, "lambda-e2e-%s" % self.arm))
         # SPIKE_SCHEMA: a schema to try in place of the checkout's, for a change that is
         # not yet in graph/.graphql (the lambda and the suite stay the checkout's)
@@ -669,6 +673,8 @@ def run(arm, extra):
     with Stack(arm) as s:
         # a run of part of the suite (-run) is kept apart from the whole one
         tag = arm + ("-real" if REAL else "") + ("-part" if any(a.startswith("-run") for a in extra) else "")
+        # SPIKE_E2E_TAG: a run kept under a name of its own (an engine, a ref), beside the arm's
+        tag += ("." + os.environ["SPIKE_E2E_TAG"]) if os.environ.get("SPIKE_E2E_TAG") else ""
         results, order, elapsed, log = {}, [], {}, open(os.path.join(RUN, "e2e-%s.log" % tag), "w")
         started = time.time()
         proc = subprocess.Popen(s.go_test(extra), cwd=os.path.join(GRAPH, "test"), stdout=subprocess.PIPE,

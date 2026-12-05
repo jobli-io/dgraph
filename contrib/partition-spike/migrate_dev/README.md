@@ -168,3 +168,38 @@ not need it.
 
 Before production's migration: count the Plugin records that have no workspace edge. Such a
 record goes to whichever workspace reaches it (dev has six, the 23 Nov data 191).
+
+
+## Production
+
+**Done, 5 Dec: the new engine alone.** Production runs `latest201` with no partition flag
+(infrastructure `prod` at `c3a7dfa`: the image tag and the allow-list entry, nothing else
+of `dev`'s 22 commits). Checked before with production's schema on both engines
+(`SPIKE_TODAY_REF=origin/prod e2e_stack.py run today`), watched during with
+`migrate_dev/probe_prod_engine.py watch` (away 58 s), compared after with
+`probe_prod_engine.py`. Design 12.52. Back to `latest163` is the tag.
+
+**The window, not started.** The steps are dev's (8 to 13 above, then storage, the web app
+and the services), on the `prod` branches, with:
+
+    gcloud builds submit . --config=migrate_dev/cloudbuild.yaml \
+      --project=joblideploy --region=australia-southeast1 \
+      --substitutions=_PROJECT=jobliprod,_CLUSTER=prod-jbox,_BUCKET=jobliprod-prod-dgraph-backups,_RUN=prod-<date>,_STAGES=
+
+What production differs in:
+
+- **Size.** 18.6 M records against dev's 2.4 M. Dev's own migration took 180 minutes (load
+  66, clean 101). Production's has not been rehearsed on its data: plan for between 5.5 and
+  23 hours. The build's limit is 24 hours (Cloud Build's own); a build that stops is
+  submitted again with the same `_RUN`.
+- **Infrastructure.** Merging `dev` into `prod` there carries more than partitions (adzuna's
+  subscription removed, automation's secret, four services' settings): it goes with the
+  services' code, in the window, not before. Its plan is printed by a push of any other
+  branch (no apply).
+- **The schema deploy.** Production's last one (23 Nov) was refused five times with
+  `Pending transactions found`. Stop what writes (the embedding reconciliation jobs, the
+  scheduler) before step 13, or it will be refused again.
+- **The restore point.** A fresh full backup kept under `release/pre-partition/`, taken
+  after the gateway's deploy has stopped sign-in, as step 10 on dev. The daily series has
+  hourly incrementals until then.
+- **Plugin records with no workspace.** None in production (counted 5 Dec).

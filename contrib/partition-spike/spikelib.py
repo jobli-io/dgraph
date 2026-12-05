@@ -88,10 +88,15 @@ class Cluster:
 
     def start_alpha(self, i=0):
         o = self.offset + i
+        flags = ["--feature-flags", acknowledged(self.flags, "--acl" in self.extra)]
+        # SPIKE_BIN_BEFORE_PARTITIONS: the binary is an engine from before the partition flags
+        # (the one production runs, latest163), which stops at a flag it does not know. With
+        # partitions off it is given none.
+        if os.environ.get("SPIKE_BIN_BEFORE_PARTITIONS") and self.flags in ("partition-namespaces=false", ""):
+            flags = []
         self._spawn("alpha%d" % i, ["alpha", "--my=localhost:%d" % (7080 + o), "-o", str(o),
                                     "--zero=" + self.zero_grpc(), "--telemetry", TELEMETRY,
-                                    "--security", self.security,
-                                    "--feature-flags", acknowledged(self.flags, "--acl" in self.extra), "--cache", "size-mb=512",
+                                    "--security", self.security] + flags + ["--cache", "size-mb=512",
                                     "--logtostderr", "-v=2"] + self.extra, self.alpha_dir(i))
 
     def stop_alpha(self, i=0, sig=signal.SIGTERM):
