@@ -422,21 +422,34 @@ def deferred_predicates(c):
     return {p["predicate"].encode() for p in sch if p.get("type") == "float32vector"}
 
 
-def without(batch, preds, counts):
-    """A batch without the triples of the deferred predicates (counted by predicate)."""
-    if not preds:
+BEYOND = b"(an edge to an ID never issued)"
+
+
+def without(batch, preds, counts, lease=0):
+    """A batch without the triples of the deferred predicates (counted by predicate), and
+    without the edges to an ID that Zero has never issued (counted under BEYOND, with the
+    predicate). No record has such an ID, and the engine refuses a mutation that names one:
+    production's workspace list of notes held 504 of them, each a real ID with one bit
+    above the 32nd set. An edge FROM such an ID is not taken out: it would be a record,
+    and the load stops on it as before."""
+    if not preds and not lease:
         return batch
     out = []
     for line in batch.splitlines(keepends=True):
         m = P.SUBJ.match(line)
         if m and m.group(2) in preds:
             counts[m.group(2)] = counts.get(m.group(2), 0) + 1
-        else:
-            out.append(line)
+            continue
+        if lease:
+            e = P.EDGE.match(line)
+            if e and int(e.group(3), 16) > lease:
+                counts[BEYOND + b" " + e.group(2)] = counts.get(BEYOND + b" " + e.group(2), 0) + 1
+                continue
+        out.append(line)
     return b"".join(out)
 
 
-def send_file(pool, c, ns, path, key, name, triples, deferred=frozenset(), left_out=None):
+def send_file(pool, c, ns, path, key, name, triples, deferred=frozenset(), left_out=None, lease=0):
     """A workspace's file sent to its partition, 64 batches at a time (eight in flight).
 
     The batches are read as they are sent: a workspace's file can be larger than the
@@ -464,7 +477,7 @@ def send_file(pool, c, ns, path, key, name, triples, deferred=frozenset(), left_
         lines += sum(b.count(b"\n") for b in part)
         # the batches are counted as they are read, so a run goes on from the same place
         # whatever is left out of them; what is deferred is taken out before sending
-        part = [b for b in (without(b, deferred, left_out) for b in part) if b.strip()]
+        part = [b for b in (without(b, deferred, left_out, lease) for b in part) if b.strip()]
         errs = [e for e in pool.map(lambda b: send(c, ns, b), part) if e]
         if errs:
             return errs
@@ -475,7 +488,9 @@ def send_file(pool, c, ns, path, key, name, triples, deferred=frozenset(), left_
             took = max(time.time() - start, 1)
             print("load: %s: %d batches, %.1f of %.1f GB, %d triples read this run, %.0f a second; about %.0f min to go%s" % (
                 name, n, pos / 1e9, size / 1e9, lines, lines / took, (size - pos) / max((pos - began_at) / took, 1) / 60,
-                "; %d vectors left for later" % sum(left_out.values()) if left_out else ""), flush=True)
+                "; left out: %d vectors for later, %d edges to IDs never issued" % (
+                    sum(k for p, k in left_out.items() if not p.startswith(BEYOND)),
+                    sum(k for p, k in left_out.items() if p.startswith(BEYOND))) if left_out else ""), flush=True)
 
 
 def stage_load(c):
@@ -485,6 +500,10 @@ def stage_load(c):
     todo = sorted(((k, v) for k, v in s["split"].items() if v["name"] and v["name"] not in s["already"] and k not in loaded),
                   key=lambda kv: kv[1]["triples"])
     start, failed = time.time(), []
+    # the highest ID Zero has issued: an edge to anything above it is to no record
+    st = c.state()
+    lease = int((st[0] if isinstance(st, tuple) else st or {}).get("maxUID") or 0)
+    print("load: IDs have been issued up to %d; an edge to a higher one is left out and counted" % lease, flush=True)
     deferred = deferred_predicates(c)
     if deferred:
         print("load: the vectors of %d predicates are left for later (MIGRATE_DEFER_VECTORS): %s" % (
@@ -495,7 +514,7 @@ def stage_load(c):
             ns = registry.get(name) or c.add_partition(name)
             path = os.path.join(WORK, "rdf", "%s.rdf" % key)
             left_out = {}
-            errs = send_file(pool, c, ns, path, key, name, v["triples"], deferred, left_out)
+            errs = send_file(pool, c, ns, path, key, name, v["triples"], deferred, left_out, lease)
             if left_out:
                 # what a workspace's load left for later, by predicate (added up over the runs)
                 kept = state().get("deferred", {})
