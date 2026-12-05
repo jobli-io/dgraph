@@ -20,7 +20,21 @@ gcloud container clusters get-credentials "${_CLUSTER}" --project="${_PROJECT}" 
 # the setting was configured and never reached the engine. An export alone (to try the
 # way there) may run in any mode, and so may an export with its split (neither writes to the
 # alpha): the pre-flight of an environment too large to be surprised by in its window.
-if [ "$*" != "export" ] && [ "$*" != "export split" ]; then
+if [ "$*" = "clean --live" ]; then
+  # The removal from the root namespace after the alpha has begun to serve: ACL is on, so
+  # the operator's password is read from the cluster's secret into the environment (it is
+  # never printed), and the alpha must say it serves.
+  said=$(kubectl -n dgraph logs dgraph-dgraph-alpha-0 --tail=-1 2>/dev/null \
+      | grep -c 'the namespace comes from the "ws" claim' || true)
+  if [ "${said:-0}" -eq 0 ]; then
+    echo "ERROR: the running alpha does not say it serves partitions: clean --live is for after go-live"
+    exit 1
+  fi
+  DGRAPH_GROOT_PASSWORD=$(kubectl -n dgraph get secret dgraph-groot -o jsonpath='{.data.password}' | base64 -d)
+  export DGRAPH_GROOT_PASSWORD
+  [ -n "$DGRAPH_GROOT_PASSWORD" ] || { echo "ERROR: the operator's password could not be read"; exit 1; }
+  echo "the alpha serves partitions; the operator's password is read from the cluster"
+elif [ "$*" != "export" ] && [ "$*" != "export split" ]; then
   # counted, not grep -q: with pipefail, grep leaving early can fail the pipe
   said=$(kubectl -n dgraph logs dgraph-dgraph-alpha-0 --tail=-1 2>/dev/null \
       | grep -c 'partition namespaces run UNSAFE (header)' || true)
