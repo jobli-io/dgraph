@@ -987,6 +987,93 @@ def stage_clean(c, live=False):
     keep_state(clean=ok)
 
 
+def stage_vectors(c, live=False):
+    """The embedding vectors `load` left out (MIGRATE_DEFER_VECTORS), written to their
+    partitions from the workspaces' files.
+
+    One batch at a time. Two batches in flight both change the HNSW index's neighbour
+    lists and one of them is aborted and sent again with all its inserts: eight in flight
+    wrote 46 vectors a second and falling in a test where one at a time wrote 390.
+
+    A vector is written only where the record has none: what an earlier run wrote is not
+    written twice (a second write of a vector is a removal and an insert in the index), and
+    a record given a newer embedding since the workspace began to serve keeps it. So the
+    stage can be stopped and run again at any time.
+
+    live: the alpha is serving (ACL on): the operator logs in to each partition."""
+    start = time.time()
+    if live:
+        live_login(c, 0)
+    sch = (c.dql("schema {}", ns=None if live else 0).get("data") or {}).get("schema") or []
+    preds = sorted(p["predicate"] for p in sch if p.get("type") == "float32vector")
+    if not preds:
+        print("vectors: the schema has no vector predicate", flush=True)
+        return keep_state(vectors=True)
+    wanted = {p.encode() for p in preds}
+    per = int(os.environ.get("MIGRATE_VECTOR_BATCH", "50"))
+    s = state()
+    registry = {e.get("name"): e["id"] for e in c.registry() if e.get("name")}
+    only = set(x for x in os.environ.get("MIGRATE_ONLY", "").split(",") if x)
+    total = failed = 0
+    for key, v in sorted(s.get("loaded", {}).items(), key=lambda kv: kv[1]["triples"]):
+        name, ns = v["name"], registry.get(v["name"])
+        if ns is None or (only and name not in only):
+            continue
+        at = None if live else ns
+        logged = time.time()
+        if live:
+            live_login(c, ns)
+        # what the partition already holds, by predicate
+        have = {}
+        for pred in preds:
+            rows = (c.dql("{ q(func: has(%s)) { uid } }" % pred, at).get("data") or {}).get("q") or []
+            have[pred.encode()] = {int(r["uid"], 16) for r in rows}
+        path = os.path.join(WORK, "rdf", "%s.rdf" % key)
+        if not os.path.exists(path):
+            print("vectors: %s: its file is not here (%s)" % (name, path), flush=True)
+            failed += 1
+            continue
+        sent = skipped = 0
+        buf, began, last = [], time.time(), time.time()
+
+        def flush_buf():
+            nonlocal buf, sent, failed, logged
+            if not buf:
+                return
+            if live and time.time() - logged > 240:
+                live_login(c, ns)
+                logged = time.time()
+            err = send(c, at, b"".join(buf), attempts=20)
+            if err:
+                failed += 1
+                print("vectors: %s: a batch was not written: %s" % (name, err), flush=True)
+            else:
+                sent += len(buf)
+            buf = []
+
+        with open(path, "rb") as f:
+            for line in f:
+                m = P.SUBJ.match(line)
+                if not m or m.group(2) not in wanted:
+                    continue
+                if int(m.group(1), 16) in have[m.group(2)]:
+                    skipped += 1
+                    continue
+                buf.append(line)
+                if len(buf) >= per:
+                    flush_buf()
+                    if sent and sent % (per * 200) == 0:
+                        print("vectors: %s: %d written (%d were there), %.0f a second overall, %.0f over the last %d" % (
+                            name, sent, skipped, sent / max(time.time() - began, 1), per * 200 / max(time.time() - last, 1), per * 200), flush=True)
+                        last = time.time()
+        flush_buf()
+        total += sent
+        if sent or skipped:
+            print("vectors: %s: %d written, %d were already there, in %.0f s" % (name, sent, skipped, time.time() - began), flush=True)
+    print("vectors: %d written in %.0f s%s" % (total, time.time() - start, "; %d batches or files FAILED" % failed if failed else ""), flush=True)
+    keep_state(vectors=not failed)
+
+
 STAGES = [("catalogue", stage_catalogue), ("export", stage_export), ("split", stage_split), ("load", stage_load), ("verify", stage_verify),
           ("dangling", stage_dangling), ("signin", stage_signin), ("catprefs", stage_catprefs), ("anchors", stage_anchors),
           ("clean", stage_clean)]
@@ -1008,9 +1095,10 @@ def main():
     live = "--live" in sys.argv
     asked = [a for a in sys.argv[1:] if a != "--live"]
     if live:
-        on = {"dangling": stage_dangling, "signin": stage_signin, "catprefs": stage_catprefs, "clean": stage_clean}
+        on = {"dangling": stage_dangling, "signin": stage_signin, "catprefs": stage_catprefs, "clean": stage_clean,
+              "vectors": stage_vectors}
         if len(asked) != 1 or asked[0] not in on:
-            raise SystemExit("--live is for `dangling`, `signin`, `catprefs` or `clean`, one at a time")
+            raise SystemExit("--live is for `dangling`, `signin`, `catprefs`, `clean` or `vectors`, one at a time")
         if REMOTE:
             print("on the serving alpha at %s; this run's files are in %s" % (REMOTE, WORK), flush=True)
             began = time.time()
@@ -1023,6 +1111,10 @@ def main():
                 timing[asked[0] + " (live)"] = t
                 keep_state(timing=timing)
         return on[asked[0]](Cluster(NAME, 700, flags=P.HEADER_MODE, fresh=False), live=True)
+    if asked == ["vectors"]:
+        with cluster() as c:
+            c.wait_ready(0, timeout=900)
+            return stage_vectors(c)
     unknown = [a for a in asked if a not in dict(STAGES)]
     if unknown:
         raise SystemExit(__doc__)
