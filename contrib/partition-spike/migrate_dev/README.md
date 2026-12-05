@@ -199,13 +199,27 @@ What production needed that dev did not:
 - **Edges to IDs Zero never issued** are left out and counted (504 note links): the engine
   refuses a mutation that names one.
 - **After go-live, against the serving alpha** (the build reads the operator's password from
-  the cluster; `run.sh` refuses unless the alpha says it serves):
+  the cluster; `run.sh` refuses unless the alpha says it serves): the embeddings, then the
+  root's clean.
 
-      --substitutions='^|^_PROJECT=jobliprod|_CLUSTER=prod-jbox|_BUCKET=jobliprod-prod-dgraph-backups|_RUN=prod-20261205|_STAGES=vectors --live|_VECTOR_ORDER=Candidate.search,Job.search,JobAd.search'
+  **The embeddings: with their index off** (design 12.54). Written into an HNSW index, each
+  batch holds every reader of the alpha up, in any workspace, for as long as it takes (a
+  page load of 0.3 s took 2 to 4.5 s), so do not run `vectors --live` plain on an alpha
+  that people are using for more than a few thousand vectors. Instead:
 
-  then the same with `_STAGES=clean --live` (optionally `_CLEAN_THREADS`). One at a time:
-  both keep their state in the run's work folder. `vectors` writes a vector only where the
-  record has none, one batch at a time, so it can be stopped and submitted again.
+      kubectl -n dgraph patch cronjob dgraph-backups-inc  -p '{"spec":{"suspend":true}}'
+      kubectl -n dgraph patch cronjob dgraph-backups-full -p '{"spec":{"suspend":true}}'
+      ... --substitutions='^|^_PROJECT=jobliprod|_CLUSTER=prod-jbox|_BUCKET=jobliprod-prod-dgraph-backups|_RUN=prod-20261205|_STAGES=vectors --live|_VECTOR_REINDEX=1|_VECTOR_BATCH=500|_VECTOR_PREDS=Candidate.search'
+
+  then the same for the next predicates (`_VECTOR_PREDS`, or `_VECTOR_SKIP` for all but
+  the ones done), and the cron jobs back to `"suspend":false`. A backup that starts while
+  an index builds cancels the build. While a predicate's index is off or building, a search
+  by it is refused in every workspace: the schema is every partition's. Production's
+  597,072 vectors took 7 minutes to write and 38 to index, in three runs. A last run with
+  no option but `_STAGES=vectors --live` must say `0 written`.
+
+  **The clean** (`_STAGES=clean --live`, optionally `_CLEAN_THREADS`) has not been run on
+  production: whether its batches hold readers up has to be measured first.
 - **The pod does not restart for a change of mode alone** when only the config file
   changes: `kubectl -n dgraph rollout restart statefulset/dgraph-dgraph-alpha` (needed for
   `migrate`; for `serve` it restarted itself).
