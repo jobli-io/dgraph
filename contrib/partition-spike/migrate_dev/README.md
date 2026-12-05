@@ -179,27 +179,38 @@ of `dev`'s 22 commits). Checked before with production's schema on both engines
 `migrate_dev/probe_prod_engine.py watch` (away 58 s), compared after with
 `probe_prod_engine.py`. Design 12.52. Back to `latest163` is the tag.
 
-**The window, not started.** The steps are dev's (8 to 13 above, then storage, the web app
-and the services), on the `prod` branches, with:
+**Done, 5 Dec: the window** (design 12.53 has the times and what each stage gave). The
+steps were dev's (8 to 13 above, then storage, the web app and the services), on the `prod`
+branches. The migration ran as `_RUN=prod-20261205`:
 
     gcloud builds submit . --config=migrate_dev/cloudbuild.yaml \
       --project=joblideploy --region=australia-southeast1 \
-      --substitutions=_PROJECT=jobliprod,_CLUSTER=prod-jbox,_BUCKET=jobliprod-prod-dgraph-backups,_RUN=prod-<date>,_STAGES=
+      --substitutions=_PROJECT=jobliprod,_CLUSTER=prod-jbox,_BUCKET=jobliprod-prod-dgraph-backups,_RUN=prod-20261205,_STAGES=...
 
-What production differs in:
+What production needed that dev did not:
 
-- **Size.** 18.6 M records against dev's 2.4 M. Dev's own migration took 180 minutes (load
-  66, clean 101). Production's has not been rehearsed on its data: plan for between 5.5 and
-  23 hours. The build's limit is 24 hours (Cloud Build's own); a build that stops is
-  submitted again with the same `_RUN`.
-- **Infrastructure.** Merging `dev` into `prod` there carries more than partitions (adzuna's
-  subscription removed, automation's secret, four services' settings): it goes with the
-  services' code, in the window, not before. Its plan is printed by a push of any other
-  branch (no apply).
-- **The schema deploy.** Production's last one (23 Nov) was refused five times with
-  `Pending transactions found`. Stop what writes (the embedding reconciliation jobs, the
-  scheduler) before step 13, or it will be refused again.
-- **The restore point.** A fresh full backup kept under `release/pre-partition/`, taken
-  after the gateway's deploy has stopped sign-in, as step 10 on dev. The daily series has
-  hourly incrementals until then.
-- **Plugin records with no workspace.** None in production (counted 5 Dec).
+- **A workspace of 176 M triples** (a 44 GB file). The load sends a file as it reads it and
+  keeps its place every 64 batches (`load.<key>.at`): a build that stops goes on from there
+  with the same `_RUN`. `_LOAD_THREADS` sets how many batches are in flight (12 was used).
+- **The embeddings left out of the load.** `_DEFER_VECTORS=1`: the float32vector predicates
+  are not written by `load`. A vector goes into its HNSW index as it is written and the cost
+  grows with the index; with them the large workspace would have taken most of a day.
+  `_STAGES=load verify dangling signin catprefs anchors` then stops before `clean`.
+- **Edges to IDs Zero never issued** are left out and counted (504 note links): the engine
+  refuses a mutation that names one.
+- **After go-live, against the serving alpha** (the build reads the operator's password from
+  the cluster; `run.sh` refuses unless the alpha says it serves):
+
+      --substitutions='^|^_PROJECT=jobliprod|_CLUSTER=prod-jbox|_BUCKET=jobliprod-prod-dgraph-backups|_RUN=prod-20261205|_STAGES=vectors --live|_VECTOR_ORDER=Candidate.search,Job.search,JobAd.search'
+
+  then the same with `_STAGES=clean --live` (optionally `_CLEAN_THREADS`). One at a time:
+  both keep their state in the run's work folder. `vectors` writes a vector only where the
+  record has none, one batch at a time, so it can be stopped and submitted again.
+- **The pod does not restart for a change of mode alone** when only the config file
+  changes: `kubectl -n dgraph rollout restart statefulset/dgraph-dgraph-alpha` (needed for
+  `migrate`; for `serve` it restarted itself).
+- **The schema deploy** went through on the first try in the window: nothing else was
+  writing. Outside a window, production's deploy of 23 Nov was refused five times with
+  `Pending transactions found`.
+- **The restore point** is `release/pre-partition/dgraph_20261205/` in production's backup
+  bucket, a full backup taken after the gateway's deploy had stopped sign-in.
