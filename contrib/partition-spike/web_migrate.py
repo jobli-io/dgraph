@@ -409,7 +409,34 @@ def batches(path, lines=4000, size=2 << 20):
         yield b"".join(buf)
 
 
-def send_file(pool, c, ns, path, key, name, triples):
+def deferred_predicates(c):
+    """MIGRATE_DEFER_VECTORS=1: the embedding vectors are not carried by `load`. Each one
+    is put into its HNSW index as it is written, one at a time and slower as the index
+    grows (production: 793,000 of them, 20 a second falling to 8 after the first 96,000,
+    against thousands a second for everything else). They stay in the workspace's file
+    (kept with the run) and are written afterwards, with the workspace already serving.
+    Returns the predicates left out: every float32vector predicate of the schema."""
+    if not os.environ.get("MIGRATE_DEFER_VECTORS"):
+        return set()
+    sch = (c.dql("schema {}", ns=0).get("data") or {}).get("schema") or []
+    return {p["predicate"].encode() for p in sch if p.get("type") == "float32vector"}
+
+
+def without(batch, preds, counts):
+    """A batch without the triples of the deferred predicates (counted by predicate)."""
+    if not preds:
+        return batch
+    out = []
+    for line in batch.splitlines(keepends=True):
+        m = P.SUBJ.match(line)
+        if m and m.group(2) in preds:
+            counts[m.group(2)] = counts.get(m.group(2), 0) + 1
+        else:
+            out.append(line)
+    return b"".join(out)
+
+
+def send_file(pool, c, ns, path, key, name, triples, deferred=frozenset(), left_out=None):
     """A workspace's file sent to its partition, 64 batches at a time (eight in flight).
 
     The batches are read as they are sent: a workspace's file can be larger than the
@@ -420,28 +447,35 @@ def send_file(pool, c, ns, path, key, name, triples):
     triples under the same IDs. Returns the errors of the first 64 that did not go in."""
     at_path = os.path.join(WORK, "load.%s.at" % key)
     done = int(open(at_path).read().strip() or 0) if os.path.exists(at_path) else 0
+    left_out = {} if left_out is None else left_out
+    size, pos = os.path.getsize(path), 0
     it = batches(path)
-    for _ in itertools.islice(it, done):
-        pass
+    for b in itertools.islice(it, done):
+        pos += len(b)
     if done:
-        print("load: %s goes on from batch %d (an earlier run sent those)" % (name, done), flush=True)
-    start, n, lines = time.time(), done, 0
+        print("load: %s goes on from batch %d (an earlier run sent those: %.1f of %.1f GB)" % (name, done, pos / 1e9, size / 1e9), flush=True)
+    start, n, lines, began_at = time.time(), done, 0, pos
     while True:
         part = list(itertools.islice(it, 64))
         if not part:
             return []
+        read = len(part)
+        pos += sum(len(b) for b in part)
+        lines += sum(b.count(b"\n") for b in part)
+        # the batches are counted as they are read, so a run goes on from the same place
+        # whatever is left out of them; what is deferred is taken out before sending
+        part = [b for b in (without(b, deferred, left_out) for b in part) if b.strip()]
         errs = [e for e in pool.map(lambda b: send(c, ns, b), part) if e]
         if errs:
             return errs
-        n += len(part)
-        lines += sum(b.count(b"\n") for b in part)
+        n += read
         with open(at_path, "w") as f:
             f.write(str(n))
-        if (n - done) % 1280 == 0:
-            rate = lines / max(time.time() - start, 1)
-            print("load: %s: %d batches, %d triples of about %d this run, %.0f a second%s" % (
-                name, n, lines, triples, rate,
-                "; about %.0f min to go" % ((triples - lines) / max(rate, 1) / 60) if not done else ""), flush=True)
+        if (n - done) % 1280 == 0 or pos >= size:
+            took = max(time.time() - start, 1)
+            print("load: %s: %d batches, %.1f of %.1f GB, %d triples read this run, %.0f a second; about %.0f min to go%s" % (
+                name, n, pos / 1e9, size / 1e9, lines, lines / took, (size - pos) / max((pos - began_at) / took, 1) / 60,
+                "; %d vectors left for later" % sum(left_out.values()) if left_out else ""), flush=True)
 
 
 def stage_load(c):
@@ -451,12 +485,25 @@ def stage_load(c):
     todo = sorted(((k, v) for k, v in s["split"].items() if v["name"] and v["name"] not in s["already"] and k not in loaded),
                   key=lambda kv: kv[1]["triples"])
     start, failed = time.time(), []
+    deferred = deferred_predicates(c)
+    if deferred:
+        print("load: the vectors of %d predicates are left for later (MIGRATE_DEFER_VECTORS): %s" % (
+            len(deferred), ", ".join(sorted(p.decode() for p in deferred))), flush=True)
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("MIGRATE_LOAD_THREADS", "8"))) as pool:
         for i, (key, v) in enumerate(todo):
             name = v["name"]
             ns = registry.get(name) or c.add_partition(name)
             path = os.path.join(WORK, "rdf", "%s.rdf" % key)
-            errs = send_file(pool, c, ns, path, key, name, v["triples"])
+            left_out = {}
+            errs = send_file(pool, c, ns, path, key, name, v["triples"], deferred, left_out)
+            if left_out:
+                # what a workspace's load left for later, by predicate (added up over the runs)
+                kept = state().get("deferred", {})
+                mine = kept.get(key, {})
+                for pred, k in left_out.items():
+                    mine[pred.decode()] = mine.get(pred.decode(), 0) + k
+                kept[key] = mine
+                keep_state(deferred=kept)
             if errs:
                 failed.append((name, errs[0]))
                 print("load: %s was not loaded whole: %s" % (name, errs[0]), flush=True)

@@ -14,6 +14,10 @@ substitutions:
   _BUCKET: joblidev-dev-dgraph-backups
   _RUN: ""
   _STAGES: ""
+  # 1: `load` leaves the embedding vectors for later (web_migrate.py, deferred_predicates)
+  _DEFER_VECTORS: ""
+  # how many batches `load` has in flight (8 if empty)
+  _LOAD_THREADS: ""
 options:
   pool:
     name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
@@ -29,4 +33,6 @@ steps:
       - _CLUSTER=$_CLUSTER
       - _BUCKET=$_BUCKET
       - _RUN=$_RUN
+      - MIGRATE_DEFER_VECTORS=$_DEFER_VECTORS
+      - _LOAD_THREADS=$_LOAD_THREADS
     args: ["-c", "[ -n \"$_RUN\" ] || { echo 'set _RUN'; exit 1; }; bash migrate_dev/run.sh $_STAGES"]

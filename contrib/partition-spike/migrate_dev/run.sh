@@ -63,6 +63,9 @@ trap 'kill $keeper 2>/dev/null || true; keep' EXIT
 
 export MIGRATE_ALPHA="http://${alpha_ip}:8080"
 export MIGRATE_WORK="$WORK"
+# an empty MIGRATE_DEFER_VECTORS is the same as unset; the threads only if given
+[ -n "${MIGRATE_DEFER_VECTORS:-}" ] || unset MIGRATE_DEFER_VECTORS
+[ -z "${_LOAD_THREADS:-}" ] || export MIGRATE_LOAD_THREADS="${_LOAD_THREADS}"
 # the alpha writes its export to the bucket as it writes its backups (the same credentials)
 export MIGRATE_EXPORT_DEST="s3://storage.googleapis.com/${_BUCKET}/${EXPORT}?secure=true"
 export MIGRATE_EXPORT_FETCH="gs://${_BUCKET}/${EXPORT}"
