@@ -164,7 +164,8 @@ class Cluster:
         if self.acl and ACL_HEADER not in (headers or {}):
             req.add_header(ACL_HEADER, self.acl)
         for k, v in (headers or {}).items():
-            req.add_header(k, v)
+            if v is not None:  # a header named with None is left out (the token, for a login)
+                req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read() or b"{}")

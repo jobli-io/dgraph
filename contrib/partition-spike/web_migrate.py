@@ -63,7 +63,7 @@ import time
 import catalogue as K
 import proof_real as P
 import web_stack
-from spikelib import Cluster, RemoteCluster
+from spikelib import ACL_HEADER, Cluster, RemoteCluster
 from web_stack import HOME, NAME
 
 # MIGRATE_ALPHA: migrate an alpha this machine does not run (the deployment's), by its HTTP
@@ -839,10 +839,14 @@ def stage_catprefs(c, live=False):
 def live_login(c, ns=0):
     """The operator's token for a namespace of an alpha that is serving (ACL on). The password
     comes from DGRAPH_GROOT_PASSWORD and goes as a variable, never in the query's text. The
-    token replaces the one in use in a single step: requests on other threads always carry one."""
+    token replaces the one in use in a single step: requests on other threads always carry one.
+    The login itself carries no token: with a partition's token on it, the alpha takes the
+    request as that partition's and refuses it the admin API (production, 5 Dec: the second
+    workspace's login failed)."""
     r = c.post("/admin", json.dumps({
         "query": "mutation($p: String!, $n: Int!) { login(userId: \"groot\", password: $p, namespace: $n) { response { accessJWT } } }",
-        "variables": {"p": os.environ.get("DGRAPH_GROOT_PASSWORD", "password"), "n": ns}}))
+        "variables": {"p": os.environ.get("DGRAPH_GROOT_PASSWORD", "password"), "n": ns}}),
+        headers={ACL_HEADER: None})
     tok = (((r.get("data") or {}).get("login") or {}).get("response") or {}).get("accessJWT")
     if not tok:
         raise SystemExit("could not log in as the operator to namespace %d: %s" % (ns, json.dumps(r.get("errors"))[:200]))
