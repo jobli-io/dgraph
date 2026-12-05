@@ -18,8 +18,9 @@ gcloud container clusters get-credentials "${_CLUSTER}" --project="${_PROJECT}" 
 # Only an alpha in migrate mode is migrated: partitions named by a header, ACL off. It is
 # asked of what the running alpha says at its start, not of its configuration: on 1 Dec
 # the setting was configured and never reached the engine. An export alone (to try the
-# way there) may run in any mode.
-if [ "$*" != "export" ]; then
+# way there) may run in any mode, and so may an export with its split (neither writes to the
+# alpha): the pre-flight of an environment too large to be surprised by in its window.
+if [ "$*" != "export" ] && [ "$*" != "export split" ]; then
   # counted, not grep -q: with pipefail, grep leaving early can fail the pipe
   said=$(kubectl -n dgraph logs dgraph-dgraph-alpha-0 --tail=-1 2>/dev/null \
       | grep -c 'partition namespaces run UNSAFE (header)' || true)

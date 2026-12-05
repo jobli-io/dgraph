@@ -52,6 +52,7 @@ on from the batches that were not done. Each stage's time is kept (state.json, `
 import concurrent.futures
 import glob
 import gzip
+import itertools
 import json
 import os
 import re
@@ -408,6 +409,41 @@ def batches(path, lines=4000, size=2 << 20):
         yield b"".join(buf)
 
 
+def send_file(pool, c, ns, path, key, name, triples):
+    """A workspace's file sent to its partition, 64 batches at a time (eight in flight).
+
+    The batches are read as they are sent: a workspace's file can be larger than the
+    memory of the machine that runs this (production's largest is 45 GB), and pool.map
+    reads all of what it is given before the first is sent. How many batches are in is
+    kept after each 64, so a run that stops in the middle of a workspace goes on from
+    there: the same file gives the same batches, and a batch sent twice writes the same
+    triples under the same IDs. Returns the errors of the first 64 that did not go in."""
+    at_path = os.path.join(WORK, "load.%s.at" % key)
+    done = int(open(at_path).read().strip() or 0) if os.path.exists(at_path) else 0
+    it = batches(path)
+    for _ in itertools.islice(it, done):
+        pass
+    if done:
+        print("load: %s goes on from batch %d (an earlier run sent those)" % (name, done), flush=True)
+    start, n, lines = time.time(), done, 0
+    while True:
+        part = list(itertools.islice(it, 64))
+        if not part:
+            return []
+        errs = [e for e in pool.map(lambda b: send(c, ns, b), part) if e]
+        if errs:
+            return errs
+        n += len(part)
+        lines += sum(b.count(b"\n") for b in part)
+        with open(at_path, "w") as f:
+            f.write(str(n))
+        if (n - done) % 1280 == 0:
+            rate = lines / max(time.time() - start, 1)
+            print("load: %s: %d batches, %d triples of about %d this run, %.0f a second%s" % (
+                name, n, lines, triples, rate,
+                "; about %.0f min to go" % ((triples - lines) / max(rate, 1) / 60) if not done else ""), flush=True)
+
+
 def stage_load(c):
     s = state()
     loaded = s.get("loaded", {})
@@ -415,12 +451,12 @@ def stage_load(c):
     todo = sorted(((k, v) for k, v in s["split"].items() if v["name"] and v["name"] not in s["already"] and k not in loaded),
                   key=lambda kv: kv[1]["triples"])
     start, failed = time.time(), []
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("MIGRATE_LOAD_THREADS", "8"))) as pool:
         for i, (key, v) in enumerate(todo):
             name = v["name"]
             ns = registry.get(name) or c.add_partition(name)
             path = os.path.join(WORK, "rdf", "%s.rdf" % key)
-            errs = [e for e in pool.map(lambda b: send(c, ns, b), batches(path)) if e]
+            errs = send_file(pool, c, ns, path, key, name, v["triples"])
             if errs:
                 failed.append((name, errs[0]))
                 print("load: %s was not loaded whole: %s" % (name, errs[0]), flush=True)
@@ -430,6 +466,9 @@ def stage_load(c):
             # loaded: the next run loads it again (the same triples, the same IDs).
             diff = type_counts_differ(c, ns, v.get("types"))
             if diff:
+                # the next run sends the whole file again, not only what was left of it
+                with open(os.path.join(WORK, "load.%s.at" % key), "w") as f:
+                    f.write("0")
                 failed.append((name, "counts differ: %s" % diff))
                 print("load: %s does not hold what was written for it: %s" % (name, diff), flush=True)
                 continue
@@ -731,12 +770,35 @@ def stage_catprefs(c, live=False):
     keep_state(catprefs=not failed)
 
 
-def remove(c, uids, label):
+def live_login(c, ns=0):
+    """The operator's token for a namespace of an alpha that is serving (ACL on). The password
+    comes from DGRAPH_GROOT_PASSWORD and goes as a variable, never in the query's text. The
+    token replaces the one in use in a single step: requests on other threads always carry one."""
+    r = c.post("/admin", json.dumps({
+        "query": "mutation($p: String!, $n: Int!) { login(userId: \"groot\", password: $p, namespace: $n) { response { accessJWT } } }",
+        "variables": {"p": os.environ.get("DGRAPH_GROOT_PASSWORD", "password"), "n": ns}}))
+    tok = (((r.get("data") or {}).get("login") or {}).get("response") or {}).get("accessJWT")
+    if not tok:
+        raise SystemExit("could not log in as the operator to namespace %d: %s" % (ns, json.dumps(r.get("errors"))[:200]))
+    c.acl = tok
+
+
+def remove(c, uids, label, live=False):
     """Removes records from the root namespace, a thousand to a batch. The batches that
     are done are kept in a file, so a run that stops goes on from there; a batch that
     keeps being aborted (batches run eight at a time and can touch the same index keys)
-    is tried again at the end, alone."""
+    is tried again at the end, alone.
+
+    live: the alpha is serving (ACL on, the namespace from the token). The operator is
+    logged in to the root namespace and its short-lived token renewed as the batches go;
+    MIGRATE_CLEAN_THREADS (default 8) says how many batches run at a time, for an alpha
+    that is answering people meanwhile."""
     start = time.time()
+    at = None if live else 0
+    threads = int(os.environ.get("MIGRATE_CLEAN_THREADS", "8"))
+    logged = time.time()
+    if live:
+        live_login(c, 0)
     uids = sorted(uids)
     chunks = [b"\n".join(b"<0x%s> * * ." % u.encode() for u in uids[i:i + 1000]) for i in range(0, len(uids), 1000)]
     path = os.path.join(WORK, "%s.done" % label)
@@ -745,20 +807,30 @@ def remove(c, uids, label):
     if done:
         print("%s: %d of %d batches were done by an earlier run" % (label, len(done), len(chunks)), flush=True)
     failed, n = [], 0
-    with open(path, "a") as log, concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for at in range(0, len(todo), 64):
-            part = todo[at:at + 64]
-            for i, err in zip(part, pool.map(lambda i: send(c, 0, chunks[i], delete=True, attempts=12), part)):
+    with open(path, "a") as log, concurrent.futures.ThreadPoolExecutor(threads) as pool:
+        for first in range(0, len(todo), 64):
+            part = todo[first:first + 64]
+            if live and time.time() - logged > 240:
+                live_login(c, 0)
+                logged = time.time()
+            for i, err in zip(part, pool.map(lambda i: send(c, at, chunks[i], delete=True, attempts=12), part)):
                 if err:
                     failed.append(i)
                 else:
                     log.write("%d\n" % i)
                     n += 1
             log.flush()
+            if n and n % 640 < 64:
+                rate = n * 1000 / max(time.time() - start, 1)
+                print("%s: %d of %d batches in %.0f s (%.0f records a second; about %.0f min to go)" % (
+                    label, n, len(todo), time.time() - start, rate, (len(todo) - n) * 1000 / max(rate, 1) / 60), flush=True)
             stop_here(label, n)
         still = []
         for i in failed:
-            err = send(c, 0, chunks[i], delete=True, attempts=40)
+            if live and time.time() - logged > 240:
+                live_login(c, 0)
+                logged = time.time()
+            err = send(c, at, chunks[i], delete=True, attempts=40)
             if err:
                 still.append((i, err))
             else:
@@ -842,7 +914,11 @@ def stage_anchors(c):
     keep_state(anchors=ok)
 
 
-def stage_clean(c):
+def stage_clean(c, live=False):
+    """live: after the alpha has begun to serve (`clean --live`). What the workspaces took
+    is by then in their partitions and checked, and the root namespace has no workspace and
+    no user left (anchors), so what is still to be removed there is reached by no rule; it
+    is removed while people work, the outage not waiting for it."""
     if not state().get("verify"):
         raise SystemExit("clean: the workspaces have not been checked against the source (run `verify` first)")
     uids = open(os.path.join(WORK, "migrated.txt")).read().split()
@@ -851,10 +927,15 @@ def stage_clean(c):
         # ... and what no workspace keeps (split). One list, so a run that stops goes on
         # from the same batches.
         uids = sorted(set(uids) | set(open(unowned).read().split()))
+    if live and not state().get("anchors"):
+        raise SystemExit("clean --live: the root namespace still has its workspaces and users (run `anchors` first)")
     keep_state(clean_started=True)
-    ok = remove(c, uids, "clean")
+    ok = remove(c, uids, "clean", live=live)
+    if live:
+        live_login(c, 0)
     left = c.dql("{ all(func: has(dgraph.type)) { count(uid) } c(func: type(Candidate)) { count(uid) } j(func: type(Job)) { count(uid) } "
-                 "apps(func: type(IntegrationApp)) { count(uid) } accounts(func: type(UserAccount)) { count(uid) } }", ns=0).get("data")
+                 "apps(func: type(IntegrationApp)) { count(uid) } accounts(func: type(UserAccount)) { count(uid) } }",
+                 ns=None if live else 0).get("data")
     print("clean: left in the root namespace: %s" % json.dumps(left), flush=True)
     keep_state(clean=ok)
 
@@ -880,9 +961,20 @@ def main():
     live = "--live" in sys.argv
     asked = [a for a in sys.argv[1:] if a != "--live"]
     if live:
-        on = {"dangling": stage_dangling, "signin": stage_signin, "catprefs": stage_catprefs}
+        on = {"dangling": stage_dangling, "signin": stage_signin, "catprefs": stage_catprefs, "clean": stage_clean}
         if len(asked) != 1 or asked[0] not in on:
-            raise SystemExit("--live is for `dangling`, `signin` or `catprefs`, one at a time")
+            raise SystemExit("--live is for `dangling`, `signin`, `catprefs` or `clean`, one at a time")
+        if REMOTE:
+            print("on the serving alpha at %s; this run's files are in %s" % (REMOTE, WORK), flush=True)
+            began = time.time()
+            try:
+                return on[asked[0]](RemoteCluster(REMOTE, WORK), live=True)
+            finally:
+                timing = state().get("timing", {})
+                t = timing.get(asked[0] + " (live)", {"seconds": 0, "runs": 0})
+                t.update(seconds=round(t["seconds"] + time.time() - began, 1), runs=t["runs"] + 1)
+                timing[asked[0] + " (live)"] = t
+                keep_state(timing=timing)
         return on[asked[0]](Cluster(NAME, 700, flags=P.HEADER_MODE, fresh=False), live=True)
     unknown = [a for a in asked if a not in dict(STAGES)]
     if unknown:

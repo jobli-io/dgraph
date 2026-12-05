@@ -25,7 +25,7 @@ PROJECT = os.environ.get("PROBE_PROJECT", "joblidev")
 APP = os.environ.get("PROBE_APP", "https://app.dev.jobli.io")
 # the job board app: the client the public job-ads pages sign in as, and where its secret is
 BOARD_CLIENT = os.environ.get("PROBE_BOARD_CLIENT", "jobli-jobboard")
-BOARD_SECRET = os.environ.get("PROBE_BOARD_SECRET", "dev-jobboard-client-secret")
+BOARD_SECRET = os.environ.get("PROBE_BOARD_SECRET", "dev-jobboard-client-secret" if PROJECT == "joblidev" else "")
 WS = sys.argv[1] if len(sys.argv) > 1 else "dc98a028"
 OTHER = sys.argv[2] if len(sys.argv) > 2 else "shared-test"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -200,12 +200,18 @@ def main():
 
     # An app client with no person (the public job-ads pages): it is told the workspaces its
     # app is installed in and no other, and the system client, which is no installed app, none.
-    board = client_token(BOARD_CLIENT, BOARD_SECRET)
+    # PROBE_BOARD_SECRET empty: the environment keeps the job board client's secret where this
+    # machine cannot read it (production), and these four are not asked.
     doc = "query ($id: [ID!]) { discoverInstalledWorkspaces(id: $id) { id name } }"
-    d, e = gql(board, doc)
-    installed = [w for w in (d or {}).get("discoverInstalledWorkspaces") or [] if w]
-    note("an app client lists the workspaces its app is installed in", len(installed) > 0 and not e,
-         "%d workspaces%s" % (len(installed), "; errors: " + short(e) if e else ""))
+    installed = []
+    if BOARD_SECRET:
+        board = client_token(BOARD_CLIENT, BOARD_SECRET)
+        d, e = gql(board, doc)
+        installed = [w for w in (d or {}).get("discoverInstalledWorkspaces") or [] if w]
+        note("an app client lists the workspaces its app is installed in", len(installed) > 0 and not e,
+             "%d workspaces%s" % (len(installed), "; errors: " + short(e) if e else ""))
+    else:
+        info("the job board client's lookup", "not asked: its secret is not readable here")
     if installed:
         one = installed[0]
         d, e = gql(board, doc, {"id": [one["id"]]})
