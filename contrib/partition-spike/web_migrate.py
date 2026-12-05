@@ -1033,8 +1033,28 @@ def stage_vectors(c, live=False):
             print("vectors: %s: its file is not here (%s)" % (name, path), flush=True)
             failed += 1
             continue
+        # The workspace's vectors, taken out of its file once into a file for each predicate,
+        # so they can be written in an order that is chosen (MIGRATE_VECTOR_ORDER: the
+        # predicates people search by first; the rest follow by name) and not the file's.
+        side = os.path.join(WORK, "vectors", key)
+        if not os.path.exists(os.path.join(side, "done")):
+            os.makedirs(side, exist_ok=True)
+            outs, t0 = {}, time.time()
+            with open(path, "rb") as f:
+                for line in f:
+                    m = P.SUBJ.match(line)
+                    if m and m.group(2) in wanted:
+                        if m.group(2) not in outs:
+                            outs[m.group(2)] = open(os.path.join(side, m.group(2).decode() + ".rdf"), "wb")
+                        outs[m.group(2)].write(line)
+            for o in outs.values():
+                o.close()
+            open(os.path.join(side, "done"), "w").write("%d\n" % len(outs))
+            print("vectors: %s: its vectors read out of its file in %.0f s (%d predicates)" % (name, time.time() - t0, len(outs)), flush=True)
+        first = [x for x in os.environ.get("MIGRATE_VECTOR_ORDER", "").split(",") if x]
+        order = [x for x in first if x in preds] + [x for x in preds if x not in first]
         sent = skipped = 0
-        buf, began, last = [], time.time(), time.time()
+        buf, began = [], time.time()
 
         def flush_buf():
             nonlocal buf, sent, failed, logged
@@ -1051,22 +1071,28 @@ def stage_vectors(c, live=False):
                 sent += len(buf)
             buf = []
 
-        with open(path, "rb") as f:
-            for line in f:
-                m = P.SUBJ.match(line)
-                if not m or m.group(2) not in wanted:
-                    continue
-                if int(m.group(1), 16) in have[m.group(2)]:
-                    skipped += 1
-                    continue
-                buf.append(line)
-                if len(buf) >= per:
-                    flush_buf()
-                    if sent and sent % (per * 200) == 0:
-                        print("vectors: %s: %d written (%d were there), %.0f a second overall, %.0f over the last %d" % (
-                            name, sent, skipped, sent / max(time.time() - began, 1), per * 200 / max(time.time() - last, 1), per * 200), flush=True)
-                        last = time.time()
-        flush_buf()
+        for pred in order:
+            ppath = os.path.join(side, pred + ".rdf")
+            if not os.path.exists(ppath):
+                continue
+            there, p0, s0, k0, last, mark = have[pred.encode()], time.time(), sent, skipped, time.time(), sent
+            with open(ppath, "rb") as f:
+                for line in f:
+                    m = P.SUBJ.match(line)
+                    if int(m.group(1), 16) in there:
+                        skipped += 1
+                        continue
+                    buf.append(line)
+                    if len(buf) >= per:
+                        flush_buf()
+                        if sent - mark >= 5000:
+                            print("vectors: %s: %s: %d written, the last %d at %.0f a second" % (
+                                name, pred, sent - s0, sent - mark, (sent - mark) / max(time.time() - last, 1)), flush=True)
+                            last, mark = time.time(), sent
+            flush_buf()
+            if sent - s0 or skipped - k0:
+                print("vectors: %s: %s: %d written, %d were already there, in %.0f s" % (
+                    name, pred, sent - s0, skipped - k0, time.time() - p0), flush=True)
         total += sent
         if sent or skipped:
             print("vectors: %s: %d written, %d were already there, in %.0f s" % (name, sent, skipped, time.time() - began), flush=True)
