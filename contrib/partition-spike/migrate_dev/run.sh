@@ -68,6 +68,8 @@ export MIGRATE_WORK="$WORK"
 [ -z "${_LOAD_THREADS:-}" ] || export MIGRATE_LOAD_THREADS="${_LOAD_THREADS}"
 [ -z "${_VECTOR_ORDER:-}" ] || export MIGRATE_VECTOR_ORDER="${_VECTOR_ORDER}"
 [ -z "${_VECTOR_BATCH:-}" ] || export MIGRATE_VECTOR_BATCH="${_VECTOR_BATCH}"
+[ -z "${_VECTOR_PREDS:-}" ] || export MIGRATE_VECTOR_PREDS="${_VECTOR_PREDS}"
+[ -z "${_VECTOR_REINDEX:-}" ] || export MIGRATE_VECTOR_REINDEX="${_VECTOR_REINDEX}"
 [ -z "${_CLEAN_THREADS:-}" ] || export MIGRATE_CLEAN_THREADS="${_CLEAN_THREADS}"
 # the alpha writes its export to the bucket as it writes its backups (the same credentials)
 export MIGRATE_EXPORT_DEST="s3://storage.googleapis.com/${_BUCKET}/${EXPORT}?secure=true"

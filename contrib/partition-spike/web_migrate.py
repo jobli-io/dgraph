@@ -1010,6 +1010,70 @@ def stage_clean(c, live=False):
     keep_state(clean=ok)
 
 
+HNSW = {"tokenizer": ["hnsw"], "index_specs": [{"name": "hnsw"}]}
+
+
+def vector_index(c, live, preds, on):
+    """Takes the HNSW index off the named vector predicates, or puts it back and waits until
+    it is built. The schema is the template's, so it is every partition's: with the index
+    off, a search by one of these predicates is refused in every workspace ("is not
+    indexed"), and with it back, the build goes over every namespace's vectors.
+
+    Only a predicate declared as `float32vector @index(hnsw)` and nothing more is touched:
+    that line is what is put back. A predicate found with no index (a run that stopped in
+    between) is taken as already off. A backup that starts while the index builds cancels
+    the build (worker/draft.go, startTask): keep the backup jobs from starting meanwhile."""
+    if live:
+        live_login(c, 0)
+    sch = {p["predicate"]: p for p in (c.dql("schema {}", ns=None if live else 0).get("data") or {}).get("schema") or []}
+    todo = []
+    for pred in preds:
+        e = {k: v for k, v in (sch.get(pred) or {}).items() if k != "predicate"}
+        indexed = {k: v for k, v in e.items() if k != "type"} == HNSW
+        if e.get("type") != "float32vector" or not (indexed or set(e) == {"type"}):
+            raise SystemExit("vectors: %s is not declared as a float32vector with a plain hnsw index or none: %s" % (pred, json.dumps(e)[:200]))
+        if indexed != on:
+            todo.append(pred)
+    if not todo:
+        print("vectors: the index is already %s for %s" % ("on" if on else "off", ", ".join(preds)), flush=True)
+        return
+    began = time.time()
+    line = "%s: float32vector @index(hnsw) ." if on else "%s: float32vector ."
+    try:
+        for attempt in range(30):
+            r = c.post("/alter", "\n".join(line % x for x in todo), None if live else 0, "text/plain", timeout=3600)
+            msg = json.dumps(r.get("errors") or "")
+            # refused while a transaction is open or another operation runs: nothing was changed, ask again
+            if not r.get("errors") or not ("Pending transactions" in msg or "already running" in msg or "retry" in msg.lower()):
+                break
+            print("vectors: the alter was refused for now (%s); asking again" % msg[:120], flush=True)
+            time.sleep(10)
+        if r.get("errors"):
+            raise SystemExit("vectors: the alter was refused: %s" % json.dumps(r["errors"])[:300])
+    except (OSError, ValueError) as e:  # the answer did not come back: the alpha goes on; what it did is read below
+        print("vectors: the alter's answer did not come back (%s); watching the alpha" % str(e)[:80], flush=True)
+    # done when the schema says so and no index is being built, seen twice
+    seen, logged, told = 0, time.time(), time.time()
+    while seen < 2:
+        time.sleep(5)
+        if live and time.time() - logged > 240:
+            live_login(c, 0)
+            logged = time.time()
+        try:
+            busy = "opIndexing" in (c.health(0).get("ongoing") or [])
+            now = {p["predicate"]: p for p in (c.dql("schema {}", ns=None if live else 0).get("data") or {}).get("schema") or []}
+        except (OSError, ValueError):
+            continue
+        ok = all(({k: v for k, v in (now.get(x) or {}).items() if k not in ("predicate", "type")} == HNSW) == on for x in todo)
+        seen = seen + 1 if ok and not busy else 0
+        if time.time() - told > 300:
+            print("vectors: the index is %s after %.0f min" % ("being built" if busy else "not yet as asked", (time.time() - began) / 60), flush=True)
+            told = time.time()
+        if not busy and not ok and time.time() - began > 120:
+            raise SystemExit("vectors: no index is being built and the schema is not as asked for %s: put it right by hand" % ", ".join(todo))
+    print("vectors: the index is %s for %s, in %.0f s" % ("back and built" if on else "off", ", ".join(todo), time.time() - began), flush=True)
+
+
 def stage_vectors(c, live=False):
     """The embedding vectors `load` left out (MIGRATE_DEFER_VECTORS), written to their
     partitions from the workspaces' files.
@@ -1023,6 +1087,16 @@ def stage_vectors(c, live=False):
     a record given a newer embedding since the workspace began to serve keeps it. So the
     stage can be stopped and run again at any time.
 
+    MIGRATE_VECTOR_PREDS: only these predicates (comma separated).
+
+    MIGRATE_VECTOR_REINDEX=1: the index of the predicates written is taken off first and put
+    back, and built once, at the end (vector_index). While a write goes into an HNSW index
+    every reader of the alpha, in any partition, waits for it: on production a page's
+    queries took 2 to 4.5 s behind each batch of 50 where they take 0.3 alone, and the
+    writes slow as the index grows. With no index the same vectors are written thousands a
+    second and readers do not wait, nor while the index is built afterwards. Give
+    MIGRATE_VECTOR_BATCH=500 with it.
+
     live: the alpha is serving (ACL on): the operator logs in to each partition."""
     start = time.time()
     if live:
@@ -1032,6 +1106,14 @@ def stage_vectors(c, live=False):
     if not preds:
         print("vectors: the schema has no vector predicate", flush=True)
         return keep_state(vectors=True)
+    named = [x for x in os.environ.get("MIGRATE_VECTOR_PREDS", "").split(",") if x]
+    if named:
+        if [x for x in named if x not in preds]:
+            raise SystemExit("vectors: not a vector predicate of the schema: %s" % ", ".join(x for x in named if x not in preds))
+        preds = [x for x in preds if x in named]
+    reindex = os.environ.get("MIGRATE_VECTOR_REINDEX", "") == "1"
+    if reindex:
+        vector_index(c, live, preds, on=False)
     wanted = {p.encode() for p in preds}
     per = int(os.environ.get("MIGRATE_VECTOR_BATCH", "50"))
     s = state()
@@ -1120,7 +1202,9 @@ def stage_vectors(c, live=False):
         if sent or skipped:
             print("vectors: %s: %d written, %d were already there, in %.0f s" % (name, sent, skipped, time.time() - began), flush=True)
     print("vectors: %d written in %.0f s%s" % (total, time.time() - start, "; %d batches or files FAILED" % failed if failed else ""), flush=True)
-    keep_state(vectors=not failed)
+    if reindex:
+        vector_index(c, live, preds, on=True)
+    keep_state(vectors=not failed and not named)
 
 
 STAGES = [("catalogue", stage_catalogue), ("export", stage_export), ("split", stage_split), ("load", stage_load), ("verify", stage_verify),
