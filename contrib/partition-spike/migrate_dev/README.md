@@ -218,8 +218,11 @@ What production needed that dev did not:
   597,072 vectors took 7 minutes to write and 38 to index, in three runs. A last run with
   no option but `_STAGES=vectors --live` must say `0 written`.
 
-  **The clean** (`_STAGES=clean --live`, optionally `_CLEAN_THREADS`) has not been run on
-  production: whether its batches hold readers up has to be measured first.
+  **The clean: do not run `clean --live` as it is on a production people are using.** Tried
+  6 Dec for seven minutes (about 250,000 of 15.8 M records, 608 a second): page loads in
+  every workspace took 1 to 6 s, some over 30 s with queries unanswered, until it was
+  cancelled. A local run on a copy an eighth the size showed no wait at all. The root's
+  copies are still there (design 12.54 lists the ways on).
 - **The pod does not restart for a change of mode alone** when only the config file
   changes: `kubectl -n dgraph rollout restart statefulset/dgraph-dgraph-alpha` (needed for
   `migrate`; for `serve` it restarted itself).
