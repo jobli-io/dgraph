@@ -12,6 +12,16 @@ WORK=/workspace/migrate
 KEPT="gs://${_BUCKET}/migration/${_RUN}/work"
 EXPORT="migration/${_RUN}/export"
 
+# _START_AT: a clock time (seconds since 1970) before which nothing is done: a run handed
+# in during the day for a window at night. The build only waits; its own limit is 24 hours.
+if [ -n "${_START_AT:-}" ]; then
+  wait_s=$(( _START_AT - $(date +%s) ))
+  if [ "$wait_s" -gt 0 ]; then
+    echo "== waiting $(( wait_s / 60 )) minutes, until $(date -u -d "@${_START_AT}" '+%Y-%m-%d %H:%M UTC')"
+    sleep "$wait_s"
+  fi
+fi
+
 echo "== cluster ${_CLUSTER} (${_PROJECT}), run ${_RUN}"
 gcloud container clusters get-credentials "${_CLUSTER}" --project="${_PROJECT}" --zone="${_ZONE}" --internal-ip
 

@@ -33,6 +33,8 @@ substitutions:
   _CLEAN_PAUSE: ""
   _CLEAN_SECONDS: ""
   _CLEAN_UNTIL: ""
+  # a clock time (seconds since 1970) the run waits for before it does anything
+  _START_AT: ""
 options:
   pool:
     name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
@@ -60,4 +62,5 @@ steps:
       - _CLEAN_PAUSE=$_CLEAN_PAUSE
       - _CLEAN_SECONDS=$_CLEAN_SECONDS
       - _CLEAN_UNTIL=$_CLEAN_UNTIL
+      - _START_AT=$_START_AT
     args: ["-c", "[ -n \"$_RUN\" ] || { echo 'set _RUN'; exit 1; }; bash migrate_dev/run.sh $_STAGES"]
