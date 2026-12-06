@@ -880,6 +880,16 @@ def remove(c, uids, label, live=False):
     per = int(os.environ.get("MIGRATE_CLEAN_BATCH", "1000"))
     pause = float(os.environ.get("MIGRATE_CLEAN_PAUSE", "0"))
     budget = float(os.environ.get("MIGRATE_CLEAN_SECONDS", "0"))
+    # MIGRATE_CLEAN_UNTIL: a clock time (seconds since 1970, UTC) the run ends at, whatever
+    # time it began: for a run let go faster in a quiet window that has an end.
+    until = float(os.environ.get("MIGRATE_CLEAN_UNTIL", "0"))
+    if until:
+        left = until - time.time()
+        if left <= 0:
+            print("%s: the time to stop at has passed (MIGRATE_CLEAN_UNTIL): nothing is removed" % label, flush=True)
+            return False
+        budget = min(budget, left) if budget else left
+        print("%s: this run ends itself in %.0f min at the latest" % (label, budget / 60), flush=True)
     path = os.path.join(WORK, "%s.done" % label)
     if per != 1000:
         if os.path.exists(path):
@@ -923,7 +933,7 @@ def remove(c, uids, label, live=False):
             if budget and time.time() - start > budget:
                 stopped = True
                 rate = n * per / max(time.time() - start, 1)
-                print("%s: stopped after %.0f s as asked (MIGRATE_CLEAN_SECONDS): %d of %d batches of %d, %.0f records a second; "
+                print("%s: stopped after %.0f s as asked (MIGRATE_CLEAN_SECONDS or _UNTIL): %d of %d batches of %d, %.0f records a second; "
                       "at that rate the rest takes about %.1f hours" % (label, time.time() - start, n, len(todo), per, rate,
                                                                          (len(todo) - n) * per / max(rate, 1) / 3600), flush=True)
                 break

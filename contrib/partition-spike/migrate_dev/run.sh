@@ -75,6 +75,7 @@ export MIGRATE_WORK="$WORK"
 [ -z "${_CLEAN_BATCH:-}" ] || export MIGRATE_CLEAN_BATCH="${_CLEAN_BATCH}"
 [ -z "${_CLEAN_PAUSE:-}" ] || export MIGRATE_CLEAN_PAUSE="${_CLEAN_PAUSE}"
 [ -z "${_CLEAN_SECONDS:-}" ] || export MIGRATE_CLEAN_SECONDS="${_CLEAN_SECONDS}"
+[ -z "${_CLEAN_UNTIL:-}" ] || export MIGRATE_CLEAN_UNTIL="${_CLEAN_UNTIL}"
 # the alpha writes its export to the bucket as it writes its backups (the same credentials)
 export MIGRATE_EXPORT_DEST="s3://storage.googleapis.com/${_BUCKET}/${EXPORT}?secure=true"
 export MIGRATE_EXPORT_FETCH="gs://${_BUCKET}/${EXPORT}"
