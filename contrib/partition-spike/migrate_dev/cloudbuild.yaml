@@ -28,6 +28,10 @@ substitutions:
   _VECTOR_REINDEX: ""
   # `clean`: how many batches in flight (8 if empty)
   _CLEAN_THREADS: ""
+  # `clean`: records to a batch (1000), seconds to wait after each batch, and seconds after which the run ends
+  _CLEAN_BATCH: ""
+  _CLEAN_PAUSE: ""
+  _CLEAN_SECONDS: ""
 options:
   pool:
     name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
@@ -51,4 +55,7 @@ steps:
       - _VECTOR_SKIP=$_VECTOR_SKIP
       - _VECTOR_REINDEX=$_VECTOR_REINDEX
       - _CLEAN_THREADS=$_CLEAN_THREADS
+      - _CLEAN_BATCH=$_CLEAN_BATCH
+      - _CLEAN_PAUSE=$_CLEAN_PAUSE
+      - _CLEAN_SECONDS=$_CLEAN_SECONDS
     args: ["-c", "[ -n \"$_RUN\" ] || { echo 'set _RUN'; exit 1; }; bash migrate_dev/run.sh $_STAGES"]

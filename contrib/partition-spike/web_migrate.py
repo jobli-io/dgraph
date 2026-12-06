@@ -870,31 +870,63 @@ def remove(c, uids, label, live=False):
     if live:
         live_login(c, 0)
     uids = sorted(uids)
-    chunks = [b"\n".join(b"<0x%s> * * ." % u.encode() for u in uids[i:i + 1000]) for i in range(0, len(uids), 1000)]
+    # A serving alpha applies a batch while every reader waits for it (production, 6 Dec: a
+    # thousand records to a batch, eight batches in flight, held page loads up for seconds).
+    # MIGRATE_CLEAN_BATCH makes the batches small, MIGRATE_CLEAN_PAUSE leaves the readers a
+    # gap after each, MIGRATE_CLEAN_SECONDS ends the run after that long (a slice, to look at
+    # what it does to page loads before letting it run). With another batch size the batches
+    # are other batches: what a run of a thousand to a batch did is taken out of the list
+    # first, and this size keeps its own record of what is done.
+    per = int(os.environ.get("MIGRATE_CLEAN_BATCH", "1000"))
+    pause = float(os.environ.get("MIGRATE_CLEAN_PAUSE", "0"))
+    budget = float(os.environ.get("MIGRATE_CLEAN_SECONDS", "0"))
     path = os.path.join(WORK, "%s.done" % label)
+    if per != 1000:
+        if os.path.exists(path):
+            gone = set(int(x) for x in open(path).read().split())
+            uids = [u for k in range(0, len(uids), 1000) if k // 1000 not in gone for u in uids[k:k + 1000]]
+            print("%s: %d batches of a thousand were done by an earlier run; %d records are left" % (label, len(gone), len(uids)), flush=True)
+        path = os.path.join(WORK, "%s.%d.done" % (label, per))
+    chunks = [b"\n".join(b"<0x%s> * * ." % u.encode() for u in uids[i:i + per]) for i in range(0, len(uids), per)]
     done = set(int(x) for x in open(path).read().split()) if os.path.exists(path) else set()
     todo = [i for i in range(len(chunks)) if i not in done]
     if done:
         print("%s: %d of %d batches were done by an earlier run" % (label, len(done), len(chunks)), flush=True)
-    failed, n = [], 0
+
+    def one(i):
+        err = send(c, at, chunks[i], delete=True, attempts=12)
+        if pause:
+            time.sleep(pause)
+        return err
+
+    failed, n, told, stopped = [], 0, time.time(), False
+    group = 64 if per >= 1000 else max(threads, 8)
     with open(path, "a") as log, concurrent.futures.ThreadPoolExecutor(threads) as pool:
-        for first in range(0, len(todo), 64):
-            part = todo[first:first + 64]
+        for first in range(0, len(todo), group):
+            part = todo[first:first + group]
             if live and time.time() - logged > 240:
                 live_login(c, 0)
                 logged = time.time()
-            for i, err in zip(part, pool.map(lambda i: send(c, at, chunks[i], delete=True, attempts=12), part)):
+            for i, err in zip(part, pool.map(one, part)):
                 if err:
                     failed.append(i)
                 else:
                     log.write("%d\n" % i)
                     n += 1
             log.flush()
-            if n and n % 640 < 64:
-                rate = n * 1000 / max(time.time() - start, 1)
+            if n and (n % 640 < group if per >= 1000 else time.time() - told > 60):
+                told = time.time()
+                rate = n * per / max(time.time() - start, 1)
                 print("%s: %d of %d batches in %.0f s (%.0f records a second; about %.0f min to go)" % (
-                    label, n, len(todo), time.time() - start, rate, (len(todo) - n) * 1000 / max(rate, 1) / 60), flush=True)
+                    label, n, len(todo), time.time() - start, rate, (len(todo) - n) * per / max(rate, 1) / 60), flush=True)
             stop_here(label, n)
+            if budget and time.time() - start > budget:
+                stopped = True
+                rate = n * per / max(time.time() - start, 1)
+                print("%s: stopped after %.0f s as asked (MIGRATE_CLEAN_SECONDS): %d of %d batches of %d, %.0f records a second; "
+                      "at that rate the rest takes about %.1f hours" % (label, time.time() - start, n, len(todo), per, rate,
+                                                                         (len(todo) - n) * per / max(rate, 1) / 3600), flush=True)
+                break
         still = []
         for i in failed:
             if live and time.time() - logged > 240:
@@ -909,7 +941,7 @@ def remove(c, uids, label, live=False):
     print("%s: %d records in %d batches removed from the root namespace in %.0f s; %d batches were tried again alone%s" % (
         label, len(uids), len(chunks), time.time() - start, len(failed),
         "; %d still failed: %s" % (len(still), still[0][1]) if still else ""), flush=True)
-    return not still
+    return not still and not stopped
 
 
 # What the catalogue's part writes, declared as the release's schema declares it, before it
