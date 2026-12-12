@@ -18,8 +18,9 @@ partition, from what the data itself says:
              at the same millisecond), or when one owns or holds the other and the same
              person deleted both within LINK_WINDOW seconds (60). Nothing else is put
              together: deletes a few seconds apart are a person working down a list. Who
-             and when come from the record's audit trail. A record that says no time is
-             dated at this run. The records nothing in their deletion owns are marked as
+             and when come from the record's audit trail. Records that say no time (and so
+             nobody's delete can be told from another's) are one deletion for the workspace,
+             dated at this run, rather than one each. The records nothing in their deletion owns are marked as
              the ones that were picked.
   audit      an audit record (the record of a create or of an update) whose record is gone:
              removed, with the edges that lead to it. A record deleted for good takes its
@@ -436,9 +437,16 @@ class Partition:
             if ra != rb:
                 parent[max(ra, rb)] = min(ra, rb)
 
-        same, joined = {}, {"one mutation": 0, "owner and owned": 0}
+        same, joined = {}, {"one mutation": 0, "owner and owned": 0, "no time": 0}
+        undated = None
         for u, r in sorted(recs.items()):
             if r["at"] is None:
+                # nothing tells one such delete from another: they are one deletion
+                if undated is None:
+                    undated = u
+                else:
+                    union(u, undated)
+                    joined["no time"] += 1
                 continue
             key = (r["at"], r["by"], r["source"])
             if key in same:
@@ -792,7 +800,8 @@ def run(mode):
                 line["in the Trash with no deletion"] = len(recs)
                 line["deletions to make"] = len(plan)
                 if recs:
-                    line["joined"] = "%d by one mutation, %d by owning" % (joined["one mutation"], joined["owner and owned"])
+                    line["joined"] = "%d by one mutation, %d by owning, %d with no time" % (
+                        joined["one mutation"], joined["owner and owned"], joined["no time"])
                     line["no audit"] = sum(1 for r in recs.values() if not r["audited"])
                     line["no time"] = sum(1 for r in recs.values() if r["at"] is None)
                     json.dump(plan, open(os.path.join(a.out, "%s.deletions.json" % name), "w"))
