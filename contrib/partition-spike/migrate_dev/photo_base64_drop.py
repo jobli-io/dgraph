@@ -66,9 +66,14 @@ def write_links(a):
         rows = [r for r in rows if (r.get("f") or "").strip() and (r.get("s") or "").strip()]
         for i in range(0, len(rows), BATCH):
             rdf = "\n".join("  <%s> <%s.link> %s ." % (r["uid"], typ, rdf_string(link_of(r["s"], r.get("h")))) for r in rows[i:i + BATCH])
-            # an upsert with nothing to look up: its condition holds on an empty set
-            a.upsert("  q as var(func: has(<%s.link>), first: 0)" % typ, [("eq(len(q), 0)", "set", rdf)])
-            written += len(rows[i:i + BATCH])
+            a.fresh()
+            r = a.c.post("/mutate?commitNow=true", "{ set {\n%s\n} }" % rdf, a.at(), "application/rdf")
+            if r.get("errors"):
+                raise SystemExit("a write failed (namespace %s): %s" % (a.ns, str(r["errors"])[:300]))
+        # counted from the database: what has a link now that had none
+        left = (a.q("{ p(func: has(<%s.fileName>)) @filter(NOT has(<%s.link>) AND has(<Identifiable.sId>)) { count(uid) } }"
+                    % (typ, typ)).get("p") or [{}])[0].get("count", 0)
+        written += len(rows) - left
     return written
 
 
