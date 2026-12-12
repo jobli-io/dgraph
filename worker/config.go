@@ -69,6 +69,12 @@ type Options struct {
 	// index might be slower. This would allow people to set their limit according to
 	// their use case.
 	TypeFilterUidLimit uint64
+
+	// EqFilterIndexRatio is how many times dearer reading one value (a store lookup per UID)
+	// is than one UID of an index list, for an eq() in a filter: the index is read when the
+	// UIDs to filter number at least the estimated index list size divided by it. 0 falls
+	// back to TypeFilterUidLimit, the ratio used before it was a setting of its own.
+	EqFilterIndexRatio uint64
 }
 
 // Config holds an instance of the server options..
@@ -116,8 +122,9 @@ func (opt Options) String() string {
 	return fmt.Sprintf("{PostingDir:%s WALDir:%s MutationsMode:%d AuthToken:**** "+
 		"AclJwtAlg:%v AclSecretKey:**** AclSecretKeyBytes:**** AccessJwtTtl:%v "+
 		"RefreshJwtTtl:%v CachePercentage:%s CacheMb:%d RemoveOnUpdate:%v Audit:%v "+
-		"ChangeDataConf:%s TypeFilterUidLimit:%d}",
+		"ChangeDataConf:%s TypeFilterUidLimit:%d EqFilterIndexRatio:%d}",
 		opt.PostingDir, opt.WALDir, opt.MutationsMode, opt.AclJwtAlg,
 		opt.AccessJwtTtl, opt.RefreshJwtTtl, opt.CachePercentage, opt.CacheMb,
-		opt.RemoveOnUpdate, opt.Audit, opt.ChangeDataConf, opt.TypeFilterUidLimit)
+		opt.RemoveOnUpdate, opt.Audit, opt.ChangeDataConf, opt.TypeFilterUidLimit,
+		opt.EqFilterIndexRatio)
 }

@@ -222,6 +222,10 @@ they form a Raft group and provide synchronous replication.
 			" vs searched via type index. If the number of elements are too low, then querying the"+
 			" index might be slower. This would allow people to set their limit according to"+
 			" their use case.").
+		Flag("eq-filter-index-ratio", "How many times dearer reading one value is than one UID of an"+
+			" index list, for an eq() in a filter. The filter reads the index when the UIDs to filter"+
+			" number at least the estimated size of the index lists divided by this ratio, and reads"+
+			" the value of each UID otherwise. 0 uses type-filter-uid-limit, as before this flag.").
 		String())
 
 	flag.String("graphql", worker.GraphQLDefaults, z.NewSuperFlagHelp(worker.GraphQLDefaults).
@@ -773,6 +777,7 @@ func run() {
 		Audit:              conf,
 		ChangeDataConf:     Alpha.Conf.GetString("cdc"),
 		TypeFilterUidLimit: x.Config.Limit.GetUint64("type-filter-uid-limit"),
+		EqFilterIndexRatio: x.Config.Limit.GetUint64("eq-filter-index-ratio"),
 	}
 
 	keys, err := x.GetEncAclKeys(Alpha.Conf)

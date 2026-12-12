@@ -2032,6 +2032,16 @@ func checkUidZero(uids []uint64) bool {
 	return false
 }
 
+// eqFilterIndexRatio is the eq-filter-index-ratio limit; 0 keeps the ratio used before it
+// existed (type-filter-uid-limit), and the result is never 0.
+func eqFilterIndexRatio() uint64 {
+	ratio := Config.EqFilterIndexRatio
+	if ratio == 0 {
+		ratio = Config.TypeFilterUidLimit
+	}
+	return max(ratio, 1)
+}
+
 func planForEqFilter(fc *functionContext, pred string, uidlist []uint64) {
 	if checkUidZero(uidlist) {
 		// We have a uid which has 0 in it. Mostly it would happen when there is only 0. But any one item
@@ -2063,8 +2073,10 @@ func planForEqFilter(fc *functionContext, pred string, uidlist []uint64) {
 		gotEstimate = false
 	}
 
-	// TODO make a different config
-	if gotEstimate && uint64(len(uidlist)) < estimatedCount/Config.TypeFilterUidLimit {
+	// Reading the index costs about one decoded UID per entry of its lists; reading values
+	// costs one store lookup per UID to filter, which is many times dearer. Read values only
+	// when there are fewer UIDs than the index lists' estimated size over that ratio.
+	if gotEstimate && uint64(len(uidlist)) < estimatedCount/eqFilterIndexRatio() {
 		fc.tokens = fc.tokens[:0]
 		fc.n = len(uidlist)
 		return

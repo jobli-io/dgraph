@@ -345,7 +345,16 @@ BUCKETS:
 		} else {
 			nullNodes = nullNodes[:0]
 		}
-		remainingCount := int(ts.Count) - len(r.UidMatrix[i].Uids)
+		// With several order keys the index walk keeps whole buckets (ties on the first key are
+		// broken later by multiSort), so the list can already hold more than Count, of which
+		// multiSortOffset are skipped after the multi sort. Count only the rows still missing.
+		// A negative count must not reach the uint64 conversion below: it wrapped to a huge
+		// number and appended every UID the walk had not reached, so multiSort then fetched
+		// and sorted the whole input to return one page.
+		remainingCount := int(ts.Count) - (len(r.UidMatrix[i].Uids) - int(out[i].multiSortOffset))
+		if remainingCount < 0 {
+			remainingCount = 0
+		}
 		canAppend := x.Min(uint64(remainingCount), uint64(len(nullNodes)))
 		r.UidMatrix[i].Uids = append(r.UidMatrix[i].Uids, nullNodes[:canAppend]...)
 
