@@ -5,6 +5,7 @@
 //	go run ./contrib/partition-spike/schemacheck ../graph/.graphql
 //
 // With -dql after the file it prints the Dgraph schema the alpha derives from it.
+// With -references it lists the required references a delete can leave with nothing.
 package main
 
 import (
@@ -21,14 +22,40 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 2 && !(len(os.Args) == 3 && os.Args[2] == "-dql") {
-		fmt.Fprintln(os.Stderr, "usage: schemacheck <schema file> [-dql]")
+	mode := ""
+	if len(os.Args) == 3 {
+		mode = os.Args[2]
+	}
+	if len(os.Args) < 2 || len(os.Args) > 3 || (mode != "" && mode != "-dql" && mode != "-references") {
+		fmt.Fprintln(os.Stderr, "usage: schemacheck <schema file> [-dql | -references]")
 		os.Exit(2)
 	}
 	text, err := os.ReadFile(os.Args[1])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	if mode == "-references" {
+		// the required references a delete can leave with nothing: not a refusal at load,
+		// a check of the release (an alpha makes the same one at
+		// /admin/schema/validate?check=references).
+		// Read as a deployment whose tenants each have a partition, which is how the
+		// schema is run: there the delete of the tenant's record leaves no holder behind.
+		x.SetPartitionNamespaces(true)
+		found, err := schema.RequiredReferences(string(text))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		for _, l := range found {
+			fmt.Println(l)
+		}
+		fmt.Printf("%d required references can be left with nothing\n", len(found))
+		if len(found) > 0 {
+			// a release is held on this
+			os.Exit(1)
+		}
+		return
 	}
 	// the load only asks that a lambda URL is set; nothing is called
 	x.Config.GraphQL = z.NewSuperFlag("lambda-url=http://localhost:1/graphql-worker;").MergeAndCheckDefault("lambda-url=;")

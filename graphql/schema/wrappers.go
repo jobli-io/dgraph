@@ -93,24 +93,27 @@ type EntityRepresentations struct {
 
 // Query/Mutation types and arg names
 const (
-	GetQuery                        QueryType    = "get"
-	DeclaredDiscoveryQuery          QueryType    = "discovery"
-	SimilarByIdQuery                QueryType    = "querySimilarById"
-	SimilarByEmbeddingQuery         QueryType    = "querySimilarByEmbedding"
-	FilterQuery                     QueryType    = "query"
-	AggregateQuery                  QueryType    = "aggregate"
-	GroupByQuery                    QueryType    = "groupBy"
-	SchemaQuery                     QueryType    = "schema"
-	EntitiesQuery                   QueryType    = "entities"
-	PasswordQuery                   QueryType    = "checkPassword"
-	HTTPQuery                       QueryType    = "http"
-	DQLQuery                        QueryType    = "dql"
-	NotSupportedQuery               QueryType    = "notsupported"
-	AddMutation                     MutationType = "add"
-	UpdateMutation                  MutationType = "update"
-	DeleteMutation                  MutationType = "delete"
-	HTTPMutation                    MutationType = "http"
-	NotSupportedMutation            MutationType = "notsupported"
+	GetQuery                QueryType    = "get"
+	DeclaredDiscoveryQuery  QueryType    = "discovery"
+	SimilarByIdQuery        QueryType    = "querySimilarById"
+	SimilarByEmbeddingQuery QueryType    = "querySimilarByEmbedding"
+	FilterQuery             QueryType    = "query"
+	AggregateQuery          QueryType    = "aggregate"
+	GroupByQuery            QueryType    = "groupBy"
+	SchemaQuery             QueryType    = "schema"
+	EntitiesQuery           QueryType    = "entities"
+	PasswordQuery           QueryType    = "checkPassword"
+	HTTPQuery               QueryType    = "http"
+	DQLQuery                QueryType    = "dql"
+	NotSupportedQuery       QueryType    = "notsupported"
+	AddMutation             MutationType = "add"
+	UpdateMutation          MutationType = "update"
+	DeleteMutation          MutationType = "delete"
+	HTTPMutation            MutationType = "http"
+	NotSupportedMutation    MutationType = "notsupported"
+	// SoftSliceMutation is a generated trash{U} or restore{U} on the type of a soft
+	// delete unit: one slice of work on the records the unit holds.
+	SoftSliceMutation               MutationType = "softslice"
 	IDType                                       = "ID"
 	InputArgName                                 = "input"
 	UpsertArgName                                = "upsert"
@@ -140,9 +143,15 @@ type Schema interface {
 	IsFederated() bool
 	SetMeta(meta *metaInfo)
 	Meta() *metaInfo
+	// SoftDeleteIncludeClaims returns the claims the schema names as showing the
+	// records a soft delete has flagged (@softDelete(includeClaim: ...)), and whether
+	// any type hides flagged records at all.
+	SoftDeleteIncludeClaims() (claims []string, hides bool)
 	// Tenant returns the name of the type marked @tenant, the type a partition holds
 	// exactly one record of, or "" if the schema marks none.
 	Tenant() string
+	// TenantType returns the type marked @tenant, or nil if the schema marks none.
+	TenantType() Type
 	// PlaneOf returns the plane the records of the named type live in: PlaneControl
 	// for a type placed there with @scope, PlaneTenant for any other name.
 	PlaneOf(typeName string) string
@@ -151,6 +160,9 @@ type Schema interface {
 	// declares them. Both are "" if the schema does not say.
 	TenantClaim() string
 	TenantNameField() string
+	// TenantDirective returns the name of the directive an operation names a tenant
+	// with (@tenant(directive: "...")), or "" if the schema declares none.
+	TenantDirective() string
 	// TenantDiscovery returns the values of the tenant claim that name no tenant, as
 	// @tenant(discovery: [...]) declares them: a request whose claim holds one, or is
 	// absent or empty, is in discovery. DiscoveryFields returns the fields a caller is
@@ -186,6 +198,12 @@ type Operation interface {
 	IsMutation() bool
 	IsSubscription() bool
 	CacheControl() string
+	// TenantSelection is the tenant the operation names with the schema's tenant
+	// directive, by name or by ID; "" where it names none.
+	TenantSelection() string
+	// IncludeDeleted is what the operation's @includeDeleted asks: whether to show the
+	// records a soft delete has flagged, and whether the operation says so at all.
+	IncludeDeleted() (include, said bool)
 }
 
 // A Field is one field from an Operation.
@@ -282,6 +300,8 @@ type Mutation interface {
 	NumUidsField() Field
 	HasLambdaOnMutate() bool
 	IsDryRun() bool
+	// SoftVerb is "trash" or "restore" for a generated trash{X} or restore{X}, else "".
+	SoftVerb() string
 }
 
 // A Query is a field (from the schema's Query type) from an Operation
@@ -305,6 +325,27 @@ type Type interface {
 	FieldsInDefaultValueEvaluationOrder(action string) []FieldDefinition
 	FieldsInTransformEvaluationOrder(action string) []FieldDefinition
 	CascadeDeleteFields() []FieldDefinition
+	// RestrictDeleteFields returns the edges marked @restrictDelete: a node of this type
+	// is not deleted while one of them holds anything.
+	RestrictDeleteFields() []FieldDefinition
+	// SoftDelete returns what @softDelete declares for this type, on the type or on an
+	// interface it implements; nil if it declares none (soft_delete.go).
+	SoftDelete() *SoftDeleteConfig
+	// SoftDeleteMutation is the name of the generated mutation that soft-deletes this
+	// type (trash{X}), or "" where the schema has none.
+	SoftDeleteMutation() string
+	// SoftUnitMembers returns, for the type of a soft delete unit, the types whose
+	// records it holds. nil for any other type.
+	SoftUnitMembers() []Type
+	// MutationFor returns the name of this type's generated mutation with the given
+	// prefix, or "" where the schema has none.
+	MutationFor(prefix string) string
+	// SoftCascadeFields returns the fields of this type marked @cascadeDelete(soft: true):
+	// the edges to the records this type owns.
+	SoftCascadeFields() []FieldDefinition
+	// SoftOwnerFields returns the fields of this type that point back at an owner: the
+	// inverse of every @cascadeDelete(soft: true) edge into this type.
+	SoftOwnerFields() []FieldDefinition
 	GetOldValueFieldsForQuery() map[string]*OldValueSelection
 	// PostValidateConfig returns the resolved @postValidate configuration for the
 	// given mutation action ("add" or "update"). Returns nil if no @postValidate
@@ -398,6 +439,9 @@ type FieldDefinition interface {
 	// When non-nil it overrides the engine's computed isRefOnly result for any
 	// sub-object produced by this expression.
 	GetDefaultValue(action string, parentTypeName string, parent map[string]interface{}, auth AuthCtx, oldValue map[string]interface{}, removeValue map[string]interface{}) (interface{}, *bool, error)
+	// HasDefault reports whether @default gives the field a value for the action
+	// ("add" or "update").
+	HasDefault(action string) bool
 	ValidateValue(action string, parentTypeName string, parent map[string]interface{}, auth AuthCtx, oldValue map[string]interface{}, removeValue map[string]interface{}) []error
 	TransformValue(action string, parentTypeName string, parent map[string]interface{}, auth AuthCtx, oldValue map[string]interface{}, removeValue map[string]interface{}) (interface{}, error)
 	CascadeDeleteConfig() *CascadeDeleteFieldConfig
@@ -446,6 +490,12 @@ type schema struct {
 	rulePreds     map[string]bool
 	rulePredsAll  bool
 	rulePredsOnce sync.Once
+	// softOwners holds, by the name of a type, the @cascadeDelete(soft: true) edges that
+	// point at it, worked out once (soft_delete.go).
+	softOwners     map[string][]softOwnerRef
+	softOwnersOnce sync.Once
+	// softVerbs holds, by name, the generated trash{X} and restore{X} mutations.
+	softVerbs map[string]softVerb
 	// discoveryQueries holds the queries declared with @discovery, by the name of
 	// their field of Query (discovery_query.go).
 	discoveryQueries map[string]*DiscoveryQuery
@@ -544,7 +594,7 @@ func (s *schema) Mutations(t MutationType) []string {
 	}
 	var result []string
 	for _, m := range s.schema.Mutation.Fields {
-		if mutationType(m.Name, s.customDirectives["Mutation"][m.Name]) == t {
+		if s.mutationTypeOf(m.Name) == t {
 			result = append(result, m.Name)
 		}
 	}
@@ -615,6 +665,82 @@ func (o *operation) Mutations() (ms []Mutation) {
 	}
 
 	return
+}
+
+// TenantSelection reads the schema's tenant directive off the operation. A value that
+// is null or empty (a variable the caller left out) names no tenant.
+func (o *operation) TenantSelection() string {
+	if o == nil || o.op == nil || o.inSchema == nil {
+		return ""
+	}
+	name := o.inSchema.TenantDirective()
+	if name == "" {
+		return ""
+	}
+	dir := o.op.Directives.ForName(name)
+	if dir == nil {
+		return ""
+	}
+	arg := dir.Arguments.ForName(TenantSelectionArg)
+	if arg == nil || arg.Value == nil {
+		return ""
+	}
+	if arg.Value.Kind == ast.Variable {
+		v, _ := o.vars[arg.Value.Raw].(string)
+		return strings.TrimSpace(v)
+	}
+	if arg.Value.Kind == ast.StringValue || arg.Value.Kind == ast.BlockValue {
+		return strings.TrimSpace(arg.Value.Raw)
+	}
+	return ""
+}
+
+// IncludeDeleted reads @includeDeleted off the operation. Written with no argument it
+// asks for the flagged records, as @dryRun written with none asks for a dry run; with
+// a variable that was left out it says nothing.
+func (o *operation) IncludeDeleted() (include, said bool) {
+	if o == nil || o.op == nil {
+		return false, false
+	}
+	dir := o.op.Directives.ForName(includeDeletedDirective)
+	if dir == nil {
+		return false, false
+	}
+	// A variable the caller left out, or sent as null, says nothing: an operation
+	// written once for callers who may or may not ask (`enabled: $includeDeleted`)
+	// leaves the choice to the token when they do not.
+	if arg := dir.Arguments.ForName("enabled"); arg != nil && arg.Value != nil && arg.Value.Kind == ast.Variable {
+		if v, sent := o.vars[arg.Value.Raw]; !sent || v == nil {
+			return false, false
+		}
+	}
+	return boolDirectiveArg(dir, "enabled", o.vars), true
+}
+
+// boolDirectiveArg is the value of a Boolean argument of a directive on an operation:
+// true when the directive is written without it, the variable's value when it names one.
+func boolDirectiveArg(dir *ast.Directive, name string, vars map[string]interface{}) bool {
+	arg := dir.Arguments.ForName(name)
+	if arg == nil {
+		return true
+	}
+	if arg.Value != nil && arg.Value.Kind == ast.Variable {
+		if val, ok := vars[arg.Value.Raw]; ok {
+			if b, ok := val.(bool); ok {
+				return b
+			}
+		}
+	}
+	if dir.Definition != nil {
+		if val, ok := dir.ArgumentMap(vars)[name]; ok {
+			if b, ok := val.(bool); ok {
+				return b
+			}
+		}
+	} else if arg.Value != nil {
+		return arg.Value.Raw == "true"
+	}
+	return false
 }
 
 func (o *operation) CacheControl() string {
@@ -805,7 +931,10 @@ func mutatedTypeMapping(s *schema,
 	m := make(map[string]*astType, len(s.schema.Mutation.Fields))
 	for _, field := range s.schema.Mutation.Fields {
 		var mutatedTypeName string
+		verb, isSoftVerb := s.softVerbs[field.Name]
 		switch {
+		case isSoftVerb:
+			mutatedTypeName = verb.typeName
 		case strings.HasPrefix(field.Name, "add"):
 			mutatedTypeName = strings.TrimPrefix(field.Name, "add")
 		case strings.HasPrefix(field.Name, "update"):
@@ -1142,6 +1271,7 @@ func lambdaOnMutateMappings(s *ast.Schema) map[string]bool {
 
 // AsSchema wraps a github.com/dgraph-io/gqlparser/ast.Schema.
 func AsSchema(s *ast.Schema, ns uint64) (Schema, error) {
+	defineTenantDirective(s)
 	customDirs, lambdaDirs := customAndLambdaMappings(s, ns)
 	dgraphPredicate := dgraphMapping(s)
 	sch := &schema{
@@ -1154,6 +1284,16 @@ func AsSchema(s *ast.Schema, ns uint64) (Schema, error) {
 		requiresDirectives: requiresMappings(s),
 		remoteResponse:     remoteResponseMapping(s),
 		meta:               &metaInfo{}, // initialize with an empty metaInfo
+	}
+	sch.softVerbs = softVerbMapping(s)
+	// A generated trash{X} or restore{X} is the update of the flag, and is told to the
+	// same webhook as that update, as an update of the type: what listens for a record
+	// going to the Trash (its history, the events built on it) hears of it whichever
+	// way it was sent.
+	for name, verb := range sch.softVerbs {
+		if !verb.unit && sch.lambdaOnMutate["update"+verb.typeName] {
+			sch.lambdaOnMutate[name] = true
+		}
 	}
 	sch.mutatedType = mutatedTypeMapping(sch, dgraphPredicate)
 	// Auth rules can't be effectively validated as part of the normal rules -
@@ -2620,7 +2760,42 @@ func (m *mutation) Arguments() map[string]interface{} {
 }
 
 func (m *mutation) ArgValue(name string) interface{} {
-	return (*field)(m).ArgValue(name)
+	f := (*field)(m)
+	if name == InputArgName {
+		if v, ok := m.op.inSchema.softVerbs[m.Name()]; ok && !v.unit {
+			return m.softVerbInput(v)
+		}
+	}
+	return f.ArgValue(name)
+}
+
+// softVerbInput gives a trash{X} or restore{X} the input of the update it stands for:
+// its filter, and a set of the flag. It is made once and kept with the mutation's
+// arguments, so what the update pipeline writes into it (defaults, transforms) is seen
+// by every later reader.
+func (m *mutation) softVerbInput(v softVerb) map[string]interface{} {
+	f := (*field)(m)
+	args := f.Arguments()
+	if inp, ok := args[InputArgName].(map[string]interface{}); ok {
+		return inp
+	}
+	set := map[string]interface{}{}
+	inp := map[string]interface{}{"set": set}
+	if filter, ok := args["filter"]; ok {
+		inp["filter"] = filter
+	}
+	if typ := m.MutatedType(); typ != nil {
+		if cfg := typ.SoftDelete(); cfg != nil {
+			set[cfg.Flag] = v.set
+			if id, given := args[cfg.Unit]; v.set && cfg.Unit != "" && given && id != nil {
+				if unit := typ.Field(cfg.Unit); unit != nil && unit.Type().IDField() != nil {
+					set[cfg.Unit] = map[string]interface{}{unit.Type().IDField().Name(): id}
+				}
+			}
+		}
+	}
+	args[InputArgName] = inp
+	return inp
 }
 
 func (m *mutation) Skip() bool {
@@ -2794,7 +2969,19 @@ func (m *mutation) GetObjectName() string {
 }
 
 func (m *mutation) MutationType() MutationType {
-	return mutationType(m.Name(), m.op.inSchema.customDirectives["Mutation"][m.Name()])
+	return m.op.inSchema.mutationTypeOf(m.Name())
+}
+
+// mutationTypeOf gives the kind of a Mutation field of this schema. A generated trash{X}
+// or restore{X} is an update.
+func (s *schema) mutationTypeOf(name string) MutationType {
+	if v, ok := s.softVerbs[name]; ok {
+		if v.unit {
+			return SoftSliceMutation
+		}
+		return UpdateMutation
+	}
+	return mutationType(name, s.customDirectives["Mutation"][name])
 }
 
 func mutationType(name string, custom *ast.Directive) MutationType {
@@ -3082,6 +3269,13 @@ type CascadeDeleteFieldConfig struct {
 	Filter            string // CEL expression
 	Depth             int    // -1 = unlimited
 	AuthMode          string // "skip" (default), "enforce", or "filter"
+	// Soft marks the edge as ownership for soft delete: the child is flagged with
+	// its owner (soft_delete.go). A delete of the owner still cascades as usual.
+	Soft bool
+	// RefuseIf is a filter on the child, for an owned edge: a soft delete of the owner
+	// is refused while a live child matches it. RefuseReason is what the caller is told.
+	RefuseIf     map[string]interface{}
+	RefuseReason string
 }
 
 // CascadeDeleteConfig returns the parsed @cascadeDelete directive config for this field,
@@ -3135,6 +3329,16 @@ func (fd *fieldDefinition) CascadeDeleteConfig() *CascadeDeleteFieldConfig {
 		cfg.AuthMode = arg.Value.Raw
 	} else {
 		cfg.AuthMode = "skip"
+	}
+	if arg := dir.Arguments.ForName("soft"); arg != nil && arg.Value.Raw == "true" {
+		cfg.Soft = true
+	}
+	if arg := dir.Arguments.ForName("refuseIf"); arg != nil && arg.Value.Raw != "" {
+		// checked when the schema is loaded (softCascadeFieldErrors)
+		cfg.RefuseIf, _ = parseFilterLiteral(arg.Value.Raw)
+	}
+	if arg := dir.Arguments.ForName("refuseReason"); arg != nil {
+		cfg.RefuseReason = arg.Value.Raw
 	}
 	return cfg
 }
@@ -3306,6 +3510,10 @@ func parsePostValidateDirective(dir *ast.Directive, action string) []*PostValida
 			return opConfigs
 		}
 	}
+	// A trash or a restore is held only to the rules declared for it (soft_delete.go).
+	if isSoftVerbAction(action) {
+		return nil
+	}
 
 	// 2. Root-level arguments apply if no operation-specific config was found.
 	var configs []*PostValidateConfig
@@ -3418,6 +3626,18 @@ func (s *schema) Tenant() string {
 	return tenantOf(s.schema)
 }
 
+func (s *schema) TenantType() Type {
+	name := s.Tenant()
+	if name == "" {
+		return nil
+	}
+	return &astType{
+		typ:             &ast.Type{NamedType: name},
+		inSchema:        s,
+		dgraphPredicate: s.dgraphPredicate,
+	}
+}
+
 func (s *schema) tenantArg(name string) string {
 	if s == nil || s.schema == nil {
 		return ""
@@ -3439,6 +3659,36 @@ func (s *schema) PlaneOf(typeName string) string {
 func (s *schema) TenantClaim() string { return s.tenantArg("claim") }
 
 func (s *schema) TenantNameField() string { return s.tenantArg("name") }
+
+func (s *schema) TenantDirective() string { return s.tenantArg("directive") }
+
+// TenantSelectionArg is the one argument of the directive an operation names a tenant
+// with: the tenant's name, or its ID.
+const TenantSelectionArg = "id"
+
+// defineTenantDirective gives the schema the directive its tenant type names
+// (@tenant(directive: "...")): one for an operation, with the one argument. It is
+// defined as the schema is loaded, so its name is the schema's and not the engine's.
+func defineTenantDirective(s *ast.Schema) {
+	def := s.Types[tenantOf(s)]
+	if def == nil {
+		return
+	}
+	name := tenantArg(def.Directives.ForName(tenantDirective), "directive")
+	if name == "" || s.Directives[name] != nil {
+		return
+	}
+	s.Directives[name] = &ast.DirectiveDefinition{
+		Name: name,
+		Description: "Names the " + def.Name + " the operation acts in, by its name or by its ID. " +
+			"It stands where the token names none, and must agree with a token that names one.",
+		Arguments: ast.ArgumentDefinitionList{{
+			Name: TenantSelectionArg,
+			Type: ast.NamedType("String", nil),
+		}},
+		Locations: []ast.DirectiveLocation{ast.LocationQuery, ast.LocationMutation, ast.LocationSubscription},
+	}
+}
 
 func (s *schema) TenantDiscovery() []string {
 	if s == nil || s.schema == nil {
@@ -3837,6 +4087,14 @@ func (fd *fieldDefinition) DgraphPredicate() string {
 
 func (fd *fieldDefinition) IsID() bool {
 	return isID(fd.fieldDef)
+}
+
+func (fd *fieldDefinition) HasDefault(action string) bool {
+	if fd == nil || fd.fieldDef == nil {
+		return false
+	}
+	dir := fd.fieldDef.Directives.ForName(defaultDirective)
+	return dir != nil && dir.Arguments.ForName(action) != nil
 }
 
 func (fd *fieldDefinition) getDefaultValueEvaluationOrder(action string) int {
@@ -4987,6 +5245,10 @@ func parseValidateDirective(dir *ast.Directive, action string) []*ValidateConfig
 		if opConfigs := parseValidateListOrObject(opArg, defaultReason); len(opConfigs) > 0 {
 			return opConfigs
 		}
+	}
+	// A trash or a restore is held only to the rules declared for it (soft_delete.go).
+	if isSoftVerbAction(action) {
+		return nil
 	}
 
 	// 2. Root-level arguments apply if no operation-specific config was found.

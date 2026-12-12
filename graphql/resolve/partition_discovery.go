@@ -179,6 +179,11 @@ func discoveryPlaces(ctx context.Context, sch schema.Schema, claims map[string]i
 		slots := make(chan struct{}, 32)
 		var failed atomic.Value
 		for i, e := range entries {
+			// a partition whose removal was asked for is closed to every tenant's token,
+			// and to a question asked across the partitions as well
+			if e.Removal != nil {
+				continue
+			}
 			wg.Add(1)
 			slots <- struct{}{}
 			go func(i int, ns uint64) {

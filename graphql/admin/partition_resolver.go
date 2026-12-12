@@ -24,6 +24,7 @@ import (
 	"github.com/dgraph-io/dgraph/v25/graphql/authorization"
 	"github.com/dgraph-io/dgraph/v25/graphql/resolve"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
+	"github.com/dgraph-io/dgraph/v25/graphql/subscription"
 	"github.com/dgraph-io/dgraph/v25/x"
 )
 
@@ -63,6 +64,11 @@ type dirEntry struct {
 	ns    uint64
 	found bool
 	until time.Time
+	// removal: the removal of the namespace has been asked for. No tenant's token is
+	// let into it again.
+	removal bool
+	// closed: the registry has the tenant's record as in the Trash.
+	closed bool
 }
 
 type tokenEntry struct {
@@ -70,8 +76,16 @@ type tokenEntry struct {
 	until time.Time
 	// refused: the caller holds nothing in the partition its token names.
 	refused bool
+	// inTrash: the partition's tenant record is in the Trash. A caller let in all the
+	// same is one who may restore it, and is held to that and to its removal.
+	inTrash bool
 	// discovery: the token names no tenant.
 	discovery bool
+	// settledAs: the claim the request is given the tenant's name under, where its
+	// token does not say the name itself (partition_selection.go); "" where it does.
+	settledAs string
+	// said: the tenant as the caller named it, for what a refused caller is told.
+	said string
 	// doorEpoch: where the door was asked, the partition's count of writes to what the
 	// rules read (resolve.GrantsEpoch) when it answered. The answer stands for that
 	// count only: a person just added is let in on their next request, and one just
@@ -82,6 +96,8 @@ type tokenEntry struct {
 	doorReads  []string
 	doorCoarse bool
 	doorAsked  bool
+	// ws: the name the token carries, for what a refused caller is told.
+	ws string
 }
 
 // door is the membership check made before a request enters a partition.
@@ -117,8 +133,25 @@ func PartitionDoorStats() (asked, refused uint64) {
 	return door.asked.Load(), door.refused.Load()
 }
 
+// refusal is what a caller the door does not let in is told, whatever the reason: no
+// workspace is registered under the name, the caller holds nothing in it, or its removal
+// has been asked for. One answer for the three, so that a token naming a workspace its
+// bearer is not in learns nothing about it, not even whether it is there. Which of the
+// three it was is logged.
 func refusal(ws string) error {
-	return errors.Errorf("the caller holds nothing in workspace %q", ws)
+	return errors.Errorf("workspace %q is not open to the caller", ws)
+}
+
+// refusedFor logs why a caller was refused, and returns the one refusal callers get.
+func refusedFor(ws, why string) error {
+	glog.V(2).Infof("partition door: workspace %q refused: %s", ws, why)
+	return refusal(ws)
+}
+
+// trashRefusal is told to a caller who holds something in the workspace: they are a
+// member of it, and are told what a member may know.
+func trashRefusal(ws string) error {
+	return errors.Errorf("workspace %q is in the Trash, and the caller is not one who may restore it", ws)
 }
 
 // holdsAnything asks the partition whether its rules show the caller any record
@@ -131,13 +164,46 @@ type doorAnswer struct {
 	in     bool
 	reads  []string
 	coarse bool
+	// inTrash: the tenant's record is in the Trash. in is then whether the caller may
+	// restore it.
+	inTrash bool
 }
 
-func holdsAnything(ns uint64, headerName, token string, who *x.Principal) (doorAnswer, error) {
-	ctx, reading := resolve.WithReadsCollector(x.WithPrincipal(x.AttachTrustedTenant(context.Background(), ns), who))
+func holdsAnything(ns uint64, headerName, token string, who *x.Principal, settledAs, name string) (doorAnswer, error) {
+	// asked with the claim as the request will have it: the tenant's name
+	ctx, reading := resolve.WithReadsCollector(x.WithPrincipal(
+		authorization.WithSettledClaim(x.AttachTrustedTenant(context.Background(), ns), settledAs, name), who))
 	in, err := holdsAnythingUnder(ctx, ns, headerName, token)
+	inTrash := false
+	if err == nil && in {
+		// A caller who holds something is still turned away from a tenant in the Trash,
+		// unless they are one who may take it out.
+		var claims map[string]interface{}
+		if who != nil {
+			claims = who.Claims
+		}
+		var may bool
+		if inTrash, may, err = resolve.TenantTrash(ctx, tenantSchema(ns), claims); err == nil && inTrash {
+			in = may
+		}
+	}
 	reads, coarse := reading.Read()
-	return doorAnswer{in: in, reads: reads, coarse: coarse}, err
+	return doorAnswer{in: in, reads: reads, coarse: coarse, inTrash: inTrash}, err
+}
+
+// tenantSchema returns the loaded GraphQL schema that serves namespace ns, or nil.
+func tenantSchema(ns uint64) schema.Schema {
+	gh, ok := adminServerVar.gqlServer.(*graphqlHandler)
+	if !ok {
+		return nil
+	}
+	gh.resolverMux.RLock()
+	r := gh.resolver[x.TemplateNamespace(ns)]
+	gh.resolverMux.RUnlock()
+	if r == nil {
+		return nil
+	}
+	return r.Schema()
 }
 
 func holdsAnythingUnder(ctx context.Context, ns uint64, headerName, token string) (bool, error) {
@@ -192,6 +258,11 @@ type jwtTenantResolver struct {
 	mu     sync.RWMutex
 	dir    map[string]dirEntry
 	tokens map[string]tokenEntry
+	// forgets counts the calls of forget. What a request works out is kept only if the
+	// count is what it was when the request began to work it out: a forget in between
+	// is of something the request may have read before it, and what it read is then
+	// not kept, where it would have been put back after the forget had cleared it.
+	forgets uint64
 }
 
 // InstallJWTTenantResolver makes the workspace claim of the root schema's auth
@@ -207,6 +278,7 @@ func InstallJWTTenantResolver(claim string, dirTTL time.Duration) {
 	x.SetTenantCredentialAttacher(t.attach)
 	x.SetTenantResolver(t.resolve)
 	x.SetTenantForgetter(t.forget)
+	x.SetTenantForgottenTeller(subscription.TellTenantForgotten)
 	// The same token is the end user's identity: see tenantTokenAuthenticator.
 	x.SetAuthenticator(tenantTokenAuthenticator{inner: edgraph.PresharedAuthenticator()})
 }
@@ -277,6 +349,8 @@ func (a tenantTokenAuthenticator) Authenticate(ctx context.Context) (*x.Principa
 func (t *jwtTenantResolver) forget(ns uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.forgets++
+	forgetTenantIDs(ns)
 	for name, e := range t.dir {
 		if e.found && e.ns == ns {
 			delete(t.dir, name)
@@ -432,6 +506,19 @@ func presentedToken(ctx context.Context) (string, error) {
 			token = v
 		}
 	}
+	// A token is base64url and dots. The decoder that verifies it also takes line breaks
+	// and other bytes it skips, so one signed token would have any number of spellings,
+	// each a new key in what the door remembers and a new round of the door's questions.
+	body := token
+	if len(body) >= 7 && strings.EqualFold(body[:7], "bearer ") {
+		body = body[7:]
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return "", errors.New("the auth token is not well formed")
+		}
+	}
 	return token, nil
 }
 
@@ -458,15 +545,31 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	if authorization.IsUnsigned(token) {
 		return t.resolveStated(ctx, token, now)
 	}
+	// The tenant the operation names itself, if it names one (partition_selection.go).
+	// What is remembered of a token is remembered for the tenant it was used with.
+	selected := x.TenantSelection(ctx)
+	if selected != "" && t.namesNoTenant(selected) {
+		// one of the values that name no tenant ("*"): the operation names none
+		selected = ""
+	}
+	key := token
+	if selected != "" {
+		key = token + "\x00" + selected
+	}
 	t.mu.RLock()
-	cached, ok := t.tokens[token]
+	cached, ok := t.tokens[key]
 	t.mu.RUnlock()
 	if ok && now.Before(cached.until) && (!cached.doorAsked ||
 		!resolve.WrittenSince(cached.ns, cached.doorReads, cached.doorCoarse, cached.doorEpoch)) {
 		if cached.refused {
-			return ctx, refusal("named by the token")
+			if cached.inTrash {
+				return ctx, trashRefusal(cached.said)
+			}
+			return ctx, refusal(cached.said)
 		}
-		return x.AttachDiscovery(x.AttachNamespace(ctx, cached.ns), cached.discovery), nil
+		return x.AttachTenantInTrash(x.AttachDiscovery(x.AttachNamespace(
+			authorization.WithSettledClaim(ctx, cached.settledAs, cached.ws), cached.ns), cached.discovery),
+			cached.inTrash), nil
 	}
 
 	meta := rootAuthMeta()
@@ -483,21 +586,59 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		return ctx, errors.Wrap(err, "auth token rejected")
 	}
 
-	ws, _ := claims.AuthVariables[t.claimName()].(string)
+	claimed, _ := claims.AuthVariables[t.claimName()].(string)
+	ws := claimed
 	ns := x.RootNamespace
+	// read before anything is worked out: see forgets
+	t.mu.RLock()
+	forgets := t.forgets
+	t.mu.RUnlock()
 	// A claim that is absent or empty names no tenant, and so does one of the values
 	// the schema declares for that (@tenant(discovery: [...])): the request is in
 	// discovery, in the root namespace.
 	discovery := ws == "" || t.namesNoTenant(ws)
 	if !discovery {
-		found, ok, err := t.lookup(ws, now)
+		// a token may name its tenant by the ID of its record
+		if ws, err = t.tenantNamed(ws, now); err != nil {
+			return ctx, errors.Wrap(err, "namespace registry lookup failed")
+		}
+	}
+	if selected != "" {
+		named, err := t.tenantNamed(selected, now)
 		if err != nil {
 			return ctx, errors.Wrap(err, "namespace registry lookup failed")
 		}
-		if !ok {
-			return ctx, errors.Errorf("no namespace is registered under the name %q", ws)
+		if !discovery && named != ws {
+			return ctx, errOtherTenant(selected, claimed)
 		}
-		ns = found
+		ws, discovery = named, false
+	}
+	// The rules read the claim as the tenant's name: where the token does not say it
+	// (it named none, or named it by ID), the request is given it.
+	settledAs := ""
+	if !discovery && ws != claimed {
+		settledAs = t.claimName()
+	}
+	// A caller who is refused is told so in the words they used: one who names a
+	// tenant by an ID they guessed does not learn its name.
+	said := claimed
+	if selected != "" {
+		said = selected
+	}
+	if !discovery {
+		// one read of the directory decides all three: a second could be of an entry
+		// forgotten and read again in between
+		entry, err := t.lookup(ws, now)
+		if err != nil {
+			return ctx, errors.Wrap(err, "namespace registry lookup failed")
+		}
+		if !entry.found {
+			return ctx, refusedFor(said, "no namespace is registered under the name")
+		}
+		if entry.removal {
+			return ctx, refusedFor(said, "its removal has been asked for")
+		}
+		ns = entry.ns
 	}
 
 	// Believe this token for as long as the directory entry, and no longer than
@@ -509,7 +650,7 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 
 	// The door: a partition is entered only by a caller who holds something in
 	// it. What the partition says is believed for the door's ttl at most.
-	refused := false
+	refused, inTrash := false, false
 	doorAsked, doorEpoch := false, uint64(0)
 	var doorReads []string
 	doorCoarse := false
@@ -519,16 +660,16 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 		doorAsked, doorEpoch = true, resolve.GrantsEpoch(ns)
 		// The count is part of the name the question is shared under: a request that
 		// read a newer count does not take the answer of a question put before it.
-		answer, err, _ := door.asking.Do(token+"\x00"+strconv.FormatUint(doorEpoch, 10), func() (interface{}, error) {
-			return holdsAnything(ns, meta.GetHeader(), token, tenantPrincipal(claims))
+		answer, err, _ := door.asking.Do(key+"\x00"+strconv.FormatUint(doorEpoch, 10), func() (interface{}, error) {
+			return holdsAnything(ns, meta.GetHeader(), token, tenantPrincipal(claims), settledAs, ws)
 		})
-		said, _ := answer.(doorAnswer)
-		in := said.in
-		doorReads, doorCoarse = said.reads, said.coarse
+		told, _ := answer.(doorAnswer)
+		in := told.in
+		doorReads, doorCoarse = told.reads, told.coarse
 		if err != nil {
 			return ctx, errors.Wrapf(err, "could not ask workspace %q about the caller", ws)
 		}
-		refused = !in
+		refused, inTrash = !in, told.inTrash
 		if now.Add(door.ttl).Before(until) {
 			until = now.Add(door.ttl)
 		}
@@ -541,16 +682,21 @@ func (t *jwtTenantResolver) resolve(ctx context.Context) (context.Context, error
 	if len(t.tokens) >= maxCached {
 		t.tokens = make(map[string]tokenEntry)
 	}
-	if until.After(now) {
-		t.tokens[token] = tokenEntry{ns: ns, until: until, refused: refused, discovery: discovery,
-			doorEpoch: doorEpoch, doorAsked: doorAsked, doorReads: doorReads, doorCoarse: doorCoarse}
+	if until.After(now) && t.forgets == forgets {
+		t.tokens[key] = tokenEntry{ns: ns, until: until, refused: refused, discovery: discovery, inTrash: inTrash,
+			doorEpoch: doorEpoch, doorAsked: doorAsked, doorReads: doorReads, doorCoarse: doorCoarse, ws: ws,
+			settledAs: settledAs, said: said}
 	}
 	t.mu.Unlock()
 
 	if refused {
-		return ctx, refusal(ws)
+		if inTrash {
+			return ctx, trashRefusal(said)
+		}
+		return ctx, refusedFor(said, "the caller holds nothing in it")
 	}
-	return x.AttachDiscovery(x.AttachNamespace(ctx, ns), discovery), nil
+	return x.AttachTenantInTrash(x.AttachDiscovery(x.AttachNamespace(
+		authorization.WithSettledClaim(ctx, settledAs, ws), ns), discovery), inTrash), nil
 }
 
 // namesNoTenant reports whether ws is one of the values the loaded schema declares
@@ -633,18 +779,53 @@ func (t *jwtTenantResolver) resolveStated(ctx context.Context, token string, now
 	ws, _ := claims.AuthVariables[t.claimName()].(string)
 	ns := x.RootNamespace
 	discovery := ws == "" || t.namesNoTenant(ws)
+	inTrash := false
 	if !discovery {
-		found, ok, err := t.lookup(ws, now)
+		entry, err := t.lookup(ws, now)
 		if err != nil {
 			return ctx, errors.Wrap(err, "namespace registry lookup failed")
 		}
-		if !ok {
+		if !entry.found {
 			return ctx, errors.Errorf("no namespace is registered under the name %q", ws)
 		}
-		ns = found
+		ns = entry.ns
+		// A service that acts as itself is not held to the tenant's Trash: it is how
+		// the tenant is removed. One that acts for a person is: the person is held to
+		// what they would be held to with a token of their own, the door apart.
+		if statedForAPerson(claims) {
+			if entry.removal {
+				return ctx, errors.Errorf("the removal of workspace %q has been asked for: it is closed", ws)
+			}
+			if entry.closed {
+				tctx := x.WithPrincipal(x.AttachTrustedTenant(context.Background(), ns), tenantPrincipal(claims))
+				closed, may, err := resolve.TenantTrash(tctx, tenantSchema(ns), claims.AuthVariables)
+				if err != nil {
+					return ctx, errors.Wrapf(err, "could not ask workspace %q whether it is in the Trash", ws)
+				}
+				if closed && !may {
+					return ctx, trashRefusal(ws)
+				}
+				inTrash = closed
+			}
+		}
 	}
 	glog.V(2).Infof("partition system: %s states claims for %q in namespace %d", who, claims.Subject, ns)
-	return x.AttachDiscovery(x.AttachNamespace(ctx, ns), discovery), nil
+	return x.AttachTenantInTrash(x.AttachDiscovery(x.AttachNamespace(ctx, ns), discovery), inTrash), nil
+}
+
+// statedForAPerson says whether stated claims are of a person a service acts for, and not
+// of the service acting as itself. A service that acts as itself states its own client
+// as the subject (the claims `sub` and `azp` are the same), or no subject at all.
+func statedForAPerson(claims *authorization.CustomClaims) bool {
+	subject := claims.Subject
+	if subject == "" {
+		subject, _ = claims.AuthVariables["sub"].(string)
+	}
+	if subject == "" {
+		return false
+	}
+	party, _ := claims.AuthVariables["azp"].(string)
+	return subject != party
 }
 
 // claimName returns the claim that names a request's tenant. The schema says which
@@ -666,29 +847,35 @@ func (t *jwtTenantResolver) claimName() string {
 	return t.claim
 }
 
-// lookup returns the namespace registered under the name ws.
-func (t *jwtTenantResolver) lookup(ws string, now time.Time) (uint64, bool, error) {
+// lookup returns what the registry has under the name ws: an entry that is not found if
+// it has nothing.
+func (t *jwtTenantResolver) lookup(ws string, now time.Time) (dirEntry, error) {
 	t.mu.RLock()
 	e, ok := t.dir[ws]
+	forgets := t.forgets
 	t.mu.RUnlock()
 	if ok && now.Before(e.until) {
-		return e.ns, e.found, nil
+		return e, nil
 	}
 
 	// The registry is read on the resolver's own authority.
-	ns, found, err := edgraph.NamespaceByName(context.Background(), ws)
+	entry, found, err := edgraph.NamespaceEntryByName(context.Background(), ws)
 	if err != nil {
-		return 0, false, err
+		return dirEntry{}, err
 	}
 	e = dirEntry{until: now.Add(dirMissTTL)}
 	if found {
-		e = dirEntry{ns: ns, found: true, until: now.Add(t.dirTTL)}
+		e = dirEntry{ns: entry.Id, found: true, until: now.Add(t.dirTTL), removal: entry.Removal != nil,
+			closed: entry.Closed != nil}
 	}
 	t.mu.Lock()
 	if len(t.dir) >= maxCached {
 		t.dir = make(map[string]dirEntry)
 	}
-	t.dir[ws] = e
+	// kept unless something was forgotten while the registry was being read: see forgets
+	if t.forgets == forgets {
+		t.dir[ws] = e
+	}
 	t.mu.Unlock()
-	return e.ns, e.found, nil
+	return e, nil
 }

@@ -52,6 +52,9 @@ type updateEvent struct {
 	RemovePatch interface{}              `json:"removePatch"`
 	Before      []map[string]interface{} `json:"before,omitempty"`
 	After       []map[string]interface{} `json:"after,omitempty"`
+	// SoftDeleted holds the records the update flagged with its own, by type: the
+	// records its roots own (soft_delete.go). Absent unless the update soft-deleted.
+	SoftDeleted map[string][]string `json:"softDeleted,omitempty"`
 }
 
 type deleteEvent struct {
@@ -63,7 +66,8 @@ type deleteEvent struct {
 // directive, and then sends that payload to the lambda URL configured with Alpha. There is no
 // guarantee that the payload will be delivered successfully to the lambda server.
 func sendWebhookEvent(ctx context.Context, m schema.Mutation, commitTs uint64,
-	rootUIDs []string, newUIDs map[string][]string, beforePayload, afterPayload []map[string]interface{}) {
+	rootUIDs []string, newUIDs map[string][]string, beforePayload, afterPayload []map[string]interface{},
+	softDeleted map[string][]string) {
 	accessJWT, _ := x.ExtractJwt(ctx)
 	var authHeader *authHeaderPayload
 	if m.GetAuthMeta() != nil {
@@ -102,6 +106,7 @@ func sendWebhookEvent(ctx context.Context, m schema.Mutation, commitTs uint64,
 			RootUIDs:    rootUIDs,
 			SetPatch:    inp["set"],
 			RemovePatch: inp["remove"],
+			SoftDeleted: softDeleted,
 		}
 		if len(beforePayload) > 0 {
 			updEv.Before = beforePayload

@@ -66,6 +66,41 @@ func InDiscovery(ctx context.Context) bool {
 	return on
 }
 
+type tenantSelectionKey struct{}
+
+// WithTenantSelection records the tenant a request names itself (the directive of its
+// operation), for the resolver to take in place of a token that names none. It is what
+// the caller wrote and nothing more: the resolver decides whether it stands.
+func WithTenantSelection(ctx context.Context, tenant string) context.Context {
+	return context.WithValue(ctx, tenantSelectionKey{}, tenant)
+}
+
+// TenantSelection returns the tenant the request names itself, or "".
+func TenantSelection(ctx context.Context) string {
+	s, _ := ctx.Value(tenantSelectionKey{}).(string)
+	return s
+}
+
+type tenantInTrashKey struct{}
+
+// AttachTenantInTrash marks a request as let into a partition whose tenant record is
+// in the Trash. The caller is one who may take it out again; what such a request may
+// do is the tenant record's own business and nothing else
+// (graphql/resolve/partition_trash.go).
+func AttachTenantInTrash(ctx context.Context, on bool) context.Context {
+	if !on {
+		return ctx
+	}
+	return context.WithValue(ctx, tenantInTrashKey{}, true)
+}
+
+// TenantInTrash reports whether the request is in a partition whose tenant record is
+// in the Trash.
+func TenantInTrash(ctx context.Context) bool {
+	on, _ := ctx.Value(tenantInTrashKey{}).(bool)
+	return on
+}
+
 var partitionNewPredicates atomic.Bool
 
 // SetPartitionNewPredicates says what happens when a mutation in a partition names a
@@ -216,6 +251,23 @@ func SetTenantForgetter(f func(ns uint64)) {
 		return
 	}
 	tenantForgetter.Store(&f)
+}
+
+var tenantForgottenTeller func(ns uint64)
+
+// SetTenantForgottenTeller installs how the cluster's other alphas are told to forget
+// what they remember of a namespace.
+func SetTenantForgottenTeller(f func(ns uint64)) {
+	tenantForgottenTeller = f
+}
+
+// ForgetTenantEverywhere drops what this alpha's tenant resolver remembers of a
+// namespace and tells the other alphas to do the same: who is let into it has changed.
+func ForgetTenantEverywhere(ns uint64) {
+	ForgetTenant(ns)
+	if tenantForgottenTeller != nil {
+		tenantForgottenTeller(ns)
+	}
 }
 
 // ForgetTenant tells the tenant resolver, if there is one, that a namespace is gone.

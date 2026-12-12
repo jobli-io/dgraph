@@ -364,7 +364,7 @@ def restart(c, debug=False):
 # (graph/.graphql) says where they go. The schema restored from the dev backup is older
 # and has neither, so every schema a probe loads is given them, and they are taken out
 # again of what a probe reads back. With the partition flags off nothing reads them.
-MARKERS = ('@tenant(claim: "ws", name: "name", discovery: ["*"])', "@grants", "@access(scope: SHARED)",
+MARKERS = ('@tenant(claim: "ws", name: "name", discovery: ["*"], directive: "workspace")', "@grants", "@access(scope: SHARED)",
            "@access(scope: TENANT)")
 
 
@@ -384,7 +384,7 @@ def marker_homes():
 
 
 # marker lines an earlier build wrote, taken out of a schema that still carries them
-RETIRED = ("@tenant", '@tenant(claim: "ws", name: "name")')
+RETIRED = ("@tenant", '@tenant(claim: "ws", name: "name")', '@tenant(claim: "ws", name: "name", discovery: ["*"])')
 
 
 def marked(schema):
@@ -401,15 +401,24 @@ def marked(schema):
 
 def unmarked(schema):
     for head, marker in marker_homes():
-        schema = schema.replace("\n" + head + "\n    " + marker + "\n", "\n" + head + "\n", 1)
+        for m in (marker,) + RETIRED:
+            schema = schema.replace("\n" + head + "\n    " + m + "\n", "\n" + head + "\n", 1)
     return schema
+
+
+def carries_markers(schema):
+    """Whether the schema has a marker at each home, as written now or by an earlier build.
+    A restored schema that has them is not loaded again only to rewrite one: it is older
+    than the engine, and is replaced by the checkout's before anything reads it."""
+    return all(any("\n" + head + "\n    " + m + "\n" in schema for m in (marker,) + RETIRED)
+               for head, marker in marker_homes())
 
 
 def get_schema(c):
     """The schema the cluster holds, without the markers. A cluster that holds a schema
     with no markers (one just restored) is given them here."""
     raw = c.admin("{ getGQLSchema { schema } }")["getGQLSchema"]["schema"]
-    if raw and marked(raw) != raw:
+    if raw and marked(raw) != raw and not carries_markers(raw):
         r = set_schema(c, raw)
         if r.get("errors"):
             raise SystemExit("the schema was refused with its markers: %s" % json.dumps(r["errors"])[:400])

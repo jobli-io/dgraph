@@ -2663,6 +2663,15 @@ func (authRw *authRewriter) rewriteRuleNode(
 		// known to fail for this caller whatever the record
 		return nil, &dql.FilterTree{Func: &dql.Function{Name: "uid", UID: []uint64{0}}}
 	}
+	if rn.Unflagged != "" {
+		// what a soft delete hides: the index test itself, with nothing to work out
+		// first, of records of the type the leaf was merged for
+		if rn.UnflaggedType == "" {
+			return nil, notFlagged(rn.Unflagged)
+		}
+		return nil, &dql.FilterTree{Op: "and", Child: []*dql.FilterTree{
+			{Func: buildTypeFunc(rn.UnflaggedType)}, notFlagged(rn.Unflagged)}}
+	}
 
 	switch {
 	case rn.CascadeWrapPred != "":

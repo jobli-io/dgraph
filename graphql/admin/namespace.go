@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/dgraph-io/dgraph/v25/edgraph"
 	"github.com/dgraph-io/dgraph/v25/graphql/resolve"
@@ -87,6 +88,18 @@ func resolveDeleteNamespace(ctx context.Context, m schema.Mutation) (*resolve.Re
 	if ns == x.RootNamespace {
 		return resolve.EmptyResult(m, errors.New("Cannot delete default namespace")), false
 	}
+	// A caller who is not a superadmin got here as one of the deployment's services,
+	// and drops only a namespace whose removal has been asked for.
+	if edgraph.AuthorizeCapability(ctx, edgraph.CapClusterAdmin) != nil {
+		entry, found, err := edgraph.NamespaceEntryOf(ctx, ns)
+		if err != nil {
+			return resolve.EmptyResult(m, err), false
+		}
+		if !found || entry.Removal == nil {
+			return resolve.EmptyResult(m, fmt.Errorf(
+				"the removal of namespace %d has not been asked for: only a superadmin may delete it", ns)), false
+		}
+	}
 	if err = (&edgraph.Server{}).DeleteNamespace(ctx, ns); err != nil {
 		return resolve.EmptyResult(m, err), false
 	}
@@ -158,4 +171,33 @@ func getDeleteNamespaceInput(m schema.Mutation) (*deleteNamespaceInput, error) {
 	var input deleteNamespaceInput
 	err = json.Unmarshal(inputByts, &input)
 	return &input, schema.GQLWrapf(err, "couldn't get input argument")
+}
+
+// resolveNamespaceRemovals lists the namespaces whose tenant record is in the Trash and
+// those whose removal has been asked for, from the registry.
+func resolveNamespaceRemovals(ctx context.Context, q schema.Query) *resolve.Resolved {
+	entries, err := edgraph.RegisteredNamespaces(ctx)
+	if err != nil {
+		return resolve.EmptyResult(q, err)
+	}
+	results := make([]map[string]interface{}, 0)
+	for _, e := range entries {
+		if e.Closed == nil && e.Removal == nil {
+			continue
+		}
+		row := map[string]interface{}{
+			"namespaceId": json.Number(strconv.FormatUint(e.Id, 10)),
+			"name":        e.Name,
+			"closed":      nil,
+			"removal":     nil,
+		}
+		if e.Closed != nil {
+			row["closed"] = e.Closed.UTC().Format(time.RFC3339)
+		}
+		if e.Removal != nil {
+			row["removal"] = e.Removal.UTC().Format(time.RFC3339)
+		}
+		results = append(results, row)
+	}
+	return resolve.DataResult(q, map[string]interface{}{q.Name(): results}, nil)
 }

@@ -483,6 +483,26 @@ const adminTypes = `
 		message: String
 	}
 
+	"""
+	A namespace whose tenant record is in the Trash, or whose removal has been asked for.
+	"""
+	type NamespaceRemoval {
+		namespaceId: UInt64
+		"""
+		The name the namespace is registered under.
+		"""
+		name: String
+		"""
+		Since when its tenant record has been in the Trash, if it is there.
+		"""
+		closed: DateTime
+		"""
+		When its removal was asked for, by a delete of its tenant record that the schema's
+		rules allowed. Unset if it has not been.
+		"""
+		removal: DateTime
+	}
+
 	input ResetPasswordInput {
 		userId: String!
 		password: String!
@@ -588,4 +608,10 @@ const adminQueries = `
 	Get the information about the backups at a given location.
 	"""
 	listBackups(input: ListBackupsInput!) : [Manifest]
+
+	"""
+	The namespaces whose tenant record is in the Trash and those whose removal has been
+	asked for. For a superadmin and for the deployment's services.
+	"""
+	namespaceRemovals: [NamespaceRemoval]
 	`

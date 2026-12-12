@@ -110,6 +110,10 @@ func (dr *declaredDiscoveryResolver) Resolve(ctx context.Context, q schema.Query
 		}
 		places = []uint64{x.RootNamespace}
 		for _, e := range entries {
+			// not one whose removal was asked for: it is closed to every tenant's token
+			if e.Removal != nil {
+				continue
+			}
 			places = append(places, e.Id)
 		}
 	default:

@@ -1,0 +1,33 @@
+# The Trash that was there before deletions, brought to the release's (trash_backfill.py).
+# Run once the release's engine and schema serve. From dgraph/contrib/partition-spike:
+#   gcloud builds submit . --config=migrate_dev/cloudbuild-trash-backfill.yaml \
+#     --project=joblideploy --region=australia-southeast1 --substitutions=_MODE=report
+# _MODE: report (reads only), apply, verify (reads only; fails the build if anything is left).
+# _STAGES: the stages to apply, in order (all when empty). _ONLY: workspaces, by namespace name.
+# _PAUSE: seconds between transactions, to go slower on a busy alpha.
+substitutions:
+  _PROJECT: joblidev
+  _ZONE: australia-southeast1-a
+  _CLUSTER: dev-jbox
+  _MODE: report
+  _STAGES: ""
+  _ONLY: ""
+  _PAUSE: "0"
+options:
+  pool:
+    name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
+  substitutionOption: ALLOW_LOOSE
+timeout: 7200s
+steps:
+  - id: trash-backfill
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    env:
+      - _PROJECT=$_PROJECT
+      - _ZONE=$_ZONE
+      - _CLUSTER=$_CLUSTER
+      - _MODE=$_MODE
+      - _STAGES=$_STAGES
+      - _ONLY=$_ONLY
+      - _PAUSE=$_PAUSE
+    args: ["-c", "bash migrate_dev/run_trash_backfill.sh"]

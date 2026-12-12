@@ -113,6 +113,17 @@ type RuleNode struct {
 	// node: code that compiles a leaf by its shape and does not look at this flag
 	// compiles the rule as written, which gives the same answer more slowly.
 	Never bool
+	// Unflagged is set on the leaf that leaves a soft delete's flagged records out
+	// (soft_delete_visibility.go): the predicate of the flag. The rewriter compiles it
+	// to the index test itself, NOT eq(<predicate>, true), with no block to work it
+	// out. The rule is kept on the node as well, for code that compiles a leaf by its
+	// shape: as written it gives the same answer.
+	Unflagged string
+	// UnflaggedType is the Dgraph type of the records the leaf was merged for. The
+	// test is of records of that type only, as a rule written for the type is: a node
+	// that is left of a removed record has no type, and is not let through. It stays
+	// with the leaf where a type's rules are read for another's (a cascade).
+	UnflaggedType string
 }
 
 type AuthContainer struct {
@@ -563,6 +574,13 @@ func authRules(sch *schema) (map[string]*TypeAuth, error) {
 	// The merge operator is always AND — the interface acts as a universal restriction
 	// applied to every access path regardless of the type's cascadeAuthPolicy.
 	if err = mergePostCascadeInterfaceAuth(sch, authRules); err != nil {
+		errResult = AppendGQLErrs(errResult, err)
+	}
+
+	// Stage 5 — what @softDelete hides. A type that declares a flag leaves its flagged
+	// records out of every query: the test is the engine's, merged here as the last and
+	// outermost AND, so no path of a type's own rules or of its cascade escapes it.
+	if err = mergeSoftDeleteVisibility(sch, authRules); err != nil {
 		errResult = AppendGQLErrs(errResult, err)
 	}
 

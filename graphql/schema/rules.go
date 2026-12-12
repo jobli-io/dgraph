@@ -36,7 +36,7 @@ func init() {
 	defnValidations = append(defnValidations, dataTypeCheck, nameCheck, directiveLocationCheck)
 
 	schemaValidations = append(schemaValidations, dgraphDirectivePredicateValidation,
-		tenantDirectiveValidation, scopeDirectiveValidation)
+		tenantDirectiveValidation, scopeDirectiveValidation, softDeleteDirectiveValidation)
 	typeValidations = append(typeValidations, idCountCheck, dgraphDirectiveTypeValidation,
 		passwordDirectiveValidation, conflictingDirectiveValidation, nonIdFieldsCheck,
 		remoteTypeValidation, generateDirectiveValidation, apolloKeyValidation,
@@ -1926,7 +1926,7 @@ func validateDirectiveValidation(sch *ast.Schema,
 	// Run a dry-run for both operations so operation-specific add/update args are also validated.
 	parentForTest := map[string]interface{}{field.Name: testValue}
 	seenErrors := make(map[string]bool)
-	for _, dryRunAction := range []string{"add", "update"} {
+	for _, dryRunAction := range ruleActions {
 		for _, err := range validateValue(sch, field, dryRunAction, typ.Name, parentForTest, AuthCtx{}, nil, nil) {
 			// Check if the error returned by ValidateValue is a PanicWrappedError.
 			// This specifically indicates a schema definition problem (malformed rule/expression).
@@ -1971,7 +1971,7 @@ func validateTypeDirectiveValidation(sch *ast.Schema, typ *ast.Definition) gqler
 			}
 		}
 	}
-	for _, argName := range []string{"rules", "add", "update"} {
+	for _, argName := range append([]string{"rules"}, ruleActions...) {
 		if arg := dir.Arguments.ForName(argName); arg != nil && arg.Value != nil {
 			if arg.Value.Kind != ast.ListValue && arg.Value.Kind != ast.ObjectValue {
 				errs = append(errs, gqlerror.ErrorPosf(arg.Position, "%s argument for @validate directive on type '%s' must be a list or object, got %v", argName, typ.Name, arg.Value.Kind))
@@ -2013,7 +2013,7 @@ func validateTypeDirectiveValidation(sch *ast.Schema, typ *ast.Definition) gqler
 		exprs = append(exprs, exprEntry{topExpr.Value.Raw, ""})
 	}
 	collectFromArg(dir.Arguments.ForName("rules"), "rules")
-	for _, arm := range []string{"add", "update"} {
+	for _, arm := range ruleActions {
 		collectFromArg(dir.Arguments.ForName(arm), arm)
 	}
 
@@ -2076,6 +2076,22 @@ func tenantDirectiveValidation(sch *ast.Schema, definitions []string) gqlerror.L
 				"Type %s; @tenant takes claim and name together: the claim of the token that names the tenant, "+
 					"and the field of this type that holds that name.", typ.Name))
 			continue
+		}
+		// directive names the directive an operation selects a tenant with
+		if d := tenantArg(dir, "directive"); d != "" {
+			ok := name != ""
+			for i, c := range d {
+				ok = ok && (c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9'))
+			}
+			switch {
+			case !ok:
+				errs = append(errs, gqlerror.ErrorPosf(dir.Position,
+					"Type %s; @tenant(directive: %q) is the name of the directive an operation names a tenant with "+
+						"(letters, digits, _), and needs claim and name: it stands for the claim.", typ.Name, d))
+			case sch.Directives[d] != nil:
+				errs = append(errs, gqlerror.ErrorPosf(dir.Position,
+					"Type %s; @tenant(directive: %q): there is already a directive @%s.", typ.Name, d, d))
+			}
 		}
 		if name == "" {
 			continue
@@ -2563,7 +2579,7 @@ func postValidateDirectiveValidation(sch *ast.Schema, typ *ast.Definition) gqler
 		exprs = append(exprs, exprEntry{topExpr.Value.Raw, ""})
 	}
 	collectFromArg(dir.Arguments.ForName("rules"), "rules")
-	for _, arm := range []string{"add", "update"} {
+	for _, arm := range ruleActions {
 		collectFromArg(dir.Arguments.ForName(arm), arm)
 	}
 

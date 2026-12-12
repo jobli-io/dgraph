@@ -231,3 +231,31 @@ What production needed that dev did not:
   `Pending transactions found`.
 - **The restore point** is `release/pre-partition/dgraph_20261205/` in production's backup
   bucket, a full backup taken after the gateway's deploy had stopped sign-in.
+
+
+## The Trash from before deletions (built 11 Dec, not run on dev or production)
+
+The release that brings deletions (`RecordDeletion`, graph `design/deletion_scheme.md`) leaves
+the records already in the Trash as they were: flagged, with no deletion, and with their
+notes, tasks and attachments still live. `trash_backfill.py` puts them right, in every
+partition, once the release's engine and schema serve (it reads the declarations from the
+schema the alpha serves, and stops if it declares no deletion). Its header says what each
+stage does and what it leaves for a person to decide.
+
+    gcloud builds submit . --config=migrate_dev/cloudbuild-trash-backfill.yaml \
+      --project=joblideploy --region=australia-southeast1 --substitutions=_MODE=report
+
+then `_MODE=apply`, then `_MODE=verify` (the build fails if anything is left). `report` and
+`verify` read only. For production add `_PROJECT=jobliprod,_CLUSTER=prod-jbox`, and run the
+type names apart, slowly, watching page loads (`_STAGES=types,_PAUSE=1`, a workspace at a time
+with `_ONLY`), after the other five stages (`_STAGES="dangling audit stamps deletions items"`):
+281,000 names took 6 s on a copy of dev's largest workspace with list pages unaffected, and
+that says nothing about a workspace a hundred times the size.
+
+Locally, against the playground (`web_stack.py up`):
+
+    MIGRATE_ALPHA=http://localhost:8780 DGRAPH_GROOT_PASSWORD=... python3 migrate_dev/trash_backfill.py report
+    python3 softdelete/backfill_api.py <callers.json>      # the Trash through the API, afterwards
+
+Run on three untouched copies of dev's data (made with a new `SPIKE_PLAYGROUND` name, and
+removed afterwards): the figures are in the design, section 11.

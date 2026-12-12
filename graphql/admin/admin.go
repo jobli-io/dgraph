@@ -8,6 +8,7 @@ package admin
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -464,6 +465,22 @@ var (
 		resolve.CreateTenantAuthMW4Mutation,
 		resolve.LoggingMWMutation,
 	}
+	// removeTenantMutMWs are the middlewares for dropping a namespace: open to a
+	// superadmin, and to one of the deployment's services for a namespace whose
+	// removal has been asked for (the resolver checks which it is).
+	removeTenantMutMWs = resolve.MutationMiddlewares{
+		resolve.IpWhitelistingMW4Mutation,
+		resolve.AclOnlyMW4Mutation,
+		resolve.RemoveTenantAuthMW4Mutation,
+		resolve.LoggingMWMutation,
+	}
+	// removeTenantQryMWs are the middlewares for listing the namespaces in the Trash and
+	// those to be removed: for the same callers.
+	removeTenantQryMWs = resolve.QueryMiddlewares{
+		resolve.IpWhitelistingMW4Query,
+		resolve.RemoveTenantAuthMW4Query,
+		resolve.LoggingMWQuery,
+	}
 	// stdAdminQryMWs are the middlewares which should be applied to queries served by admin
 	// server unless some exceptional behaviour is required
 	stdAdminQryMWs = resolve.QueryMiddlewares{
@@ -491,11 +508,12 @@ var (
 		resolve.LoggingMWMutation,
 	}
 	adminQueryMWConfig = map[string]resolve.QueryMiddlewares{
-		"health":       minimalAdminQryMWs, // dgraph checks Guardian auth for health
-		"state":        minimalAdminQryMWs, // dgraph checks Guardian auth for state
-		"config":       gogQryMWs,
-		"listBackups":  gogQryMWs,
-		"getGQLSchema": stdAdminQryMWs,
+		"health":            minimalAdminQryMWs, // dgraph checks Guardian auth for health
+		"state":             minimalAdminQryMWs, // dgraph checks Guardian auth for state
+		"config":            gogQryMWs,
+		"listBackups":       gogQryMWs,
+		"namespaceRemovals": removeTenantQryMWs,
+		"getGQLSchema":      stdAdminQryMWs,
 		// for queries and mutations related to User/Group, dgraph handles Guardian auth,
 		// so no need to apply GuardianAuth Middleware
 		"queryUser":      minimalAdminQryMWs,
@@ -518,7 +536,7 @@ var (
 		"assign":          gogMutMWs,
 		"updateGQLSchema": stdAdminMutMWs,
 		"addNamespace":    createTenantMutMWs,
-		"deleteNamespace": gogAclMutMWs,
+		"deleteNamespace": removeTenantMutMWs,
 		"nameNamespace":   gogAclMutMWs,
 		"resetPassword":   gogAclMutMWs,
 		// for queries and mutations related to User/Group, dgraph handles Guardian auth,
@@ -544,6 +562,22 @@ func SchemaValidate(sch string) error {
 
 	_, err = schema.FromString(schHandler.GQLSchema(), x.RootNamespace)
 	return err
+}
+
+// SchemaRequiredReferences is the check a release runs on a schema that loads: it
+// returns, a line each, the required references a delete can leave with nothing
+// (schema.RequiredReferences). A load does not refuse them, so that a schema which
+// never deletes what it refers to is not held to it; a deployment that wants none asks
+// here before it loads the schema.
+func SchemaRequiredReferences(sch string) error {
+	found, err := schema.RequiredReferences(sch)
+	if err != nil {
+		return err
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(found, "\n"))
 }
 
 // GraphQLHealth is used to report the health status of a GraphQL server.
@@ -769,6 +803,9 @@ func newAdminResolverFactory() resolve.ResolverFactory {
 		}).
 		WithQueryResolver("listBackups", func(q schema.Query) resolve.QueryResolver {
 			return resolve.QueryResolverFunc(resolveListBackups)
+		}).
+		WithQueryResolver("namespaceRemovals", func(q schema.Query) resolve.QueryResolver {
+			return resolve.QueryResolverFunc(resolveNamespaceRemovals)
 		}).
 		WithQueryResolver("task", func(q schema.Query) resolve.QueryResolver {
 			return resolve.QueryResolverFunc(resolveTask)

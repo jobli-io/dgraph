@@ -287,10 +287,42 @@ func (n *NativeClusterBroker) broadcastToPeers(msg *InvalidationMessage) {
 		resp, err := client.Do(req)
 		if err != nil {
 			glog.Warningf("Failed to broadcast invalidation to peer %s: %s", addr, err)
+			// A peer that does not hear that a tenant was closed or removed goes on letting
+			// its callers in until what it remembers runs out. That message is sent again,
+			// off the request's path, a few times over a few seconds.
+			if msg.ForgetTenant {
+				go resendToPeer(url, payload)
+			}
 			continue
 		}
 		resp.Body.Close()
 	}
+}
+
+// resendToPeer sends a message a peer did not take, again: three more times, a second,
+// two and four apart.
+func resendToPeer(url string, payload []byte) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		time.Sleep(wait)
+		req, err := http.NewRequest("POST", url, strings.NewReader(string(payload)))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if sig := SignPeerMessage(payload); sig != "" {
+			req.Header.Set(PeerSignatureHeader, sig)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode < 300 {
+				return
+			}
+		}
+	}
+	glog.Errorf("a peer did not take the message that a tenant was forgotten (%s): it will let that tenant's "+
+		"callers in until what it remembers of them runs out", url)
 }
 
 func isLocalIP(ipStr string) bool {

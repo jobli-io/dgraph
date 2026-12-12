@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/golang/glog"
 	"github.com/pkg/errors"
@@ -43,6 +45,15 @@ const (
 	nsIdPred    = "dgraph.namespace.id"
 	nsNamePred  = "dgraph.namespace.name"
 	nsTemplPred = "dgraph.namespace.template"
+	// nsClosedPred is when the tenant's record went to the Trash, kept in step with the
+	// record by the mutations that put it there and take it out. The record is what
+	// decides who is let in; this is how a job finds the partitions in the Trash
+	// without asking each one.
+	nsClosedPred = "dgraph.namespace.closed"
+	// nsRemovalPred is when the removal of the partition was asked for, by a delete
+	// of the tenant's record that its rules allowed. It is the only record of that:
+	// nothing in the partition is written, and from then on no tenant's token is let in.
+	nsRemovalPred = "dgraph.namespace.removal"
 )
 
 // NamespaceEntry is one record of the registry.
@@ -50,6 +61,10 @@ type NamespaceEntry struct {
 	Id       uint64 `json:"id"`
 	Name     string `json:"name,omitempty"`
 	Template uint64 `json:"template"`
+	// Closed is when the tenant's record went to the Trash, if it is there.
+	Closed *time.Time `json:"closed,omitempty"`
+	// Removal is when the removal of the namespace was asked for, if it was.
+	Removal *time.Time `json:"removal,omitempty"`
 }
 
 // registryCtx is a context for the engine's own reads and writes of the registry:
@@ -119,9 +134,11 @@ func UnregisterNamespace(ctx context.Context, ns uint64) error {
 }
 
 type registryRow struct {
-	Id       *uint64 `json:"id"`
-	Name     string  `json:"name"`
-	Template *uint64 `json:"template"`
+	Id       *uint64    `json:"id"`
+	Name     string     `json:"name"`
+	Template *uint64    `json:"template"`
+	Closed   *time.Time `json:"closed"`
+	Removal  *time.Time `json:"removal"`
 }
 
 func readRegistry(ctx context.Context, fn string, vars map[string]string) ([]NamespaceEntry, error) {
@@ -129,8 +146,8 @@ func readRegistry(ctx context.Context, fn string, vars map[string]string) ([]Nam
 	if len(vars) > 0 {
 		decl = "query q($name: string) "
 	}
-	q := fmt.Sprintf(`%s{ q(func: %s) @filter(type(%s)) { id: %s name: %s template: %s } }`,
-		decl, fn, nsTypeName, nsIdPred, nsNamePred, nsTemplPred)
+	q := fmt.Sprintf(`%s{ q(func: %s) @filter(type(%s)) { id: %s name: %s template: %s closed: %s removal: %s } }`,
+		decl, fn, nsTypeName, nsIdPred, nsNamePred, nsTemplPred, nsClosedPred, nsRemovalPred)
 	resp, err := (&Server{}).doQuery(registryCtx(ctx), &Request{
 		req:    &api.Request{Query: q, Vars: vars, ReadOnly: true},
 		doAuth: NoAuthorize,
@@ -149,7 +166,7 @@ func readRegistry(ctx context.Context, fn string, vars map[string]string) ([]Nam
 		if r.Id == nil {
 			continue
 		}
-		e := NamespaceEntry{Id: *r.Id, Name: r.Name, Template: *r.Id}
+		e := NamespaceEntry{Id: *r.Id, Name: r.Name, Template: *r.Id, Closed: r.Closed, Removal: r.Removal}
 		if r.Template != nil {
 			e.Template = *r.Template
 		}
@@ -188,6 +205,107 @@ func NamespaceByName(ctx context.Context, name string) (ns uint64, found bool, e
 	return 0, false, errors.Errorf("the namespace registry has more than one entry named %q", name)
 }
 
+// NamespaceEntryByName returns the record of the namespace registered under name.
+// found is false if none is, or if the name is the root's.
+func NamespaceEntryByName(ctx context.Context, name string) (entry NamespaceEntry, found bool, err error) {
+	if name == "" {
+		return NamespaceEntry{}, false, nil
+	}
+	entries, err := readRegistry(ctx, "eq("+nsNamePred+", $name)", map[string]string{"$name": name})
+	if err != nil {
+		return NamespaceEntry{}, false, err
+	}
+	switch len(entries) {
+	case 0:
+		return NamespaceEntry{}, false, nil
+	case 1:
+		if entries[0].Id == x.RootNamespace {
+			return NamespaceEntry{}, false, nil
+		}
+		return entries[0], true, nil
+	}
+	glog.Errorf("the namespace registry has %d entries named %q", len(entries), name)
+	return NamespaceEntry{}, false, errors.Errorf("the namespace registry has more than one entry named %q", name)
+}
+
+// NamespaceEntryOf returns the record of namespace ns. found is false if it has none.
+func NamespaceEntryOf(ctx context.Context, ns uint64) (entry NamespaceEntry, found bool, err error) {
+	entries, err := readRegistry(ctx, fmt.Sprintf("eq(%s, %d)", nsIdPred, ns), nil)
+	if err != nil || len(entries) == 0 {
+		return NamespaceEntry{}, false, err
+	}
+	return entries[0], true, nil
+}
+
+// SetNamespaceClosed records that the tenant's record of namespace ns is in the Trash
+// since at, or, with a nil at, that it is not. A namespace already recorded as closed
+// keeps the time it has: the mutation that put the record there may be repeated.
+func SetNamespaceClosed(ctx context.Context, ns uint64, at *time.Time) error {
+	if ns == x.RootNamespace {
+		return errors.New("the root namespace has no entry in the registry")
+	}
+	query := fmt.Sprintf(`{
+		e as var(func: eq(%s, %d)) @filter(type(%s))
+		c as var(func: uid(e)) @filter(has(%s))
+	}`, nsIdPred, ns, nsTypeName, nsClosedPred)
+	var mut *api.Mutation
+	if at == nil {
+		mut = &api.Mutation{DelNquads: []byte(fmt.Sprintf("uid(c) <%s> * .", nsClosedPred)),
+			Cond: "@if(gt(len(c), 0))"}
+	} else {
+		mut = &api.Mutation{
+			SetNquads: []byte(fmt.Sprintf("uid(e) <%s> %q^^<xs:dateTime> .", nsClosedPred,
+				at.UTC().Format(time.RFC3339))),
+			Cond: "@if(eq(len(e), 1) AND eq(len(c), 0))"}
+	}
+	_, err := (&Server{}).doQuery(registryCtx(ctx), &Request{
+		req:    &api.Request{CommitNow: true, Query: query, Mutations: []*api.Mutation{mut}},
+		doAuth: NoAuthorize,
+	})
+	return errors.Wrapf(err, "while writing the registry entry of namespace %d", ns)
+}
+
+// RequestNamespaceRemoval records, at the time at, that the removal of namespace ns
+// was asked for, and returns the time on record: at, or the time of the first request
+// if it had been asked for before. A namespace with no record is refused: there would
+// be nowhere to keep the request.
+func RequestNamespaceRemoval(ctx context.Context, ns uint64, at time.Time) (time.Time, error) {
+	if ns == x.RootNamespace {
+		return time.Time{}, errors.New("the root namespace cannot be removed")
+	}
+	// The request is written only on an entry that is recorded as closed, in the one
+	// transaction: a tenant restored a moment before, whose entry was opened again, is
+	// not marked for removal behind the restore.
+	query := fmt.Sprintf(`{
+		e as var(func: eq(%s, %d)) @filter(type(%s))
+		r as var(func: uid(e)) @filter(has(%s))
+		c as var(func: uid(e)) @filter(has(%s))
+	}`, nsIdPred, ns, nsTypeName, nsRemovalPred, nsClosedPred)
+	_, err := (&Server{}).doQuery(registryCtx(ctx), &Request{
+		req: &api.Request{CommitNow: true, Query: query, Mutations: []*api.Mutation{{
+			SetNquads: []byte(fmt.Sprintf("uid(e) <%s> %q^^<xs:dateTime> .", nsRemovalPred,
+				at.UTC().Format(time.RFC3339))),
+			Cond: "@if(eq(len(e), 1) AND eq(len(r), 0) AND eq(len(c), 1))"}}},
+		doAuth: NoAuthorize,
+	})
+	if err != nil {
+		return time.Time{}, errors.Wrapf(err, "while writing the registry entry of namespace %d", ns)
+	}
+	// what was written is read back: the request stands only if the record has it
+	entry, found, err := NamespaceEntryOf(ctx, ns)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !found {
+		return time.Time{}, errors.Errorf("namespace %d has no entry in the registry to keep the request in", ns)
+	}
+	if entry.Removal == nil {
+		return time.Time{}, errors.Errorf("namespace %d is not recorded as closed: its removal is asked for "+
+			"once its tenant is in the Trash", ns)
+	}
+	return *entry.Removal, nil
+}
+
 // NamespaceName returns the name namespace ns is registered under, or "" if it has
 // no record or no name.
 func NamespaceName(ctx context.Context, ns uint64) (string, error) {
@@ -212,4 +330,35 @@ func (s *Server) NameNamespace(ctx context.Context, ns uint64, name string) erro
 		return errors.Errorf("the name %q is a number and would be taken for a namespace ID", name)
 	}
 	return RegisterNamespace(ctx, ns, name)
+}
+
+// TenantRecordIDs returns the IDs of the records of one type in namespace ns: for a
+// partition and its tenant type, the one record the partition is of. It is read on the
+// engine's own authority, to know a tenant by the ID of its record.
+func TenantRecordIDs(ctx context.Context, ns uint64, dgraphType string) ([]uint64, error) {
+	if dgraphType == "" {
+		return nil, nil
+	}
+	q := fmt.Sprintf(`{ q(func: type(%s), first: 2) { uid } }`, dgraphType)
+	resp, err := (&Server{}).doQuery(
+		context.WithValue(x.AttachTrustedTenant(ctx, ns), IsGraphql, true),
+		&Request{req: &api.Request{Query: q, ReadOnly: true}, doAuth: NoAuthorize})
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Q []struct {
+			Uid string `json:"uid"`
+		} `json:"q"`
+	}
+	if err := json.Unmarshal(resp.GetJson(), &out); err != nil {
+		return nil, err
+	}
+	ids := make([]uint64, 0, len(out.Q))
+	for _, r := range out.Q {
+		if id, err := strconv.ParseUint(strings.TrimPrefix(r.Uid, "0x"), 16, 64); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
 }

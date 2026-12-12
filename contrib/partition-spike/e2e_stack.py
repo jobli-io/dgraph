@@ -488,10 +488,11 @@ def automation_rules(gateway):
         new, err = add(key, "by-%d" % (time.time() * 1000 % 100000))
         got["adds a step with an action"] = (err[:90] if err else "made") if (err or new) else "nothing made"
         if new and new.get("forStep"):
-            d, err = ask(key, "mutation($a: [ID!], $s: [ID!]) { deleteAutomationWebhookAction(filter: { id: $a }) { numUids } "
-                              "deleteAutomationStep(filter: { id: $s }) { numUids } }", {"a": [new["id"]], "s": [new["forStep"]["id"]]})
-            got["removes what they added"] = err or "%s action, %s step" % ((d.get("deleteAutomationWebhookAction") or {}).get("numUids"),
-                                                                           (d.get("deleteAutomationStep") or {}).get("numUids"))
+            # an action has no delete of its own: deleting the step takes it
+            d, err = ask(key, "mutation($s: [ID!]) { deleteAutomationStep(filter: { id: $s }) { numUids } }", {"s": [new["forStep"]["id"]]})
+            left, _ = ask(key, "query($a: ID!) { getAutomationWebhookAction(id: $a) { id } }", {"a": new["id"]})
+            got["removes what they added"] = err or "%s step, action %s" % ((d.get("deleteAutomationStep") or {}).get("numUids"),
+                                                                             "left" if (left or {}).get("getAutomationWebhookAction") else "gone")
         d, err = ask(key, "mutation { addAutomationBubbleUp(input: [{ depth: 1 }]) { numUids } }")
         got["adds a bubble-up on its own"] = err[:70] if err else json.dumps(d)
         return json.dumps(got)

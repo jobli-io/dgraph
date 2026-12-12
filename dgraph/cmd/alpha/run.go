@@ -243,6 +243,12 @@ they form a Raft group and provide synchronous replication.
 		Flag("max-first",
 			"The largest page size (first) a list in a GraphQL query may ask for; a larger one "+
 				"is cut to it. 0, the default, sets no limit.").
+		Flag("max-records",
+			"The most records one GraphQL mutation may take: the records an update, a delete, a "+
+				"trash or a restore names with its filter, the records an add is given, and the "+
+				"size of a slice. Past it nothing is written and the caller is told to send it in "+
+				"parts. It does not apply to the deployment's own services. 0, the default, sets "+
+				"no limit.").
 		Flag("share-count",
 			"Answer a list and the count of the same records (queryX and aggregateX with one "+
 				"filter, in one request) with one query, so that the filter and the rules are "+
@@ -872,6 +878,7 @@ func run() {
 	x.Config.GraphQLDebug = x.Config.GraphQL.GetBool("debug")
 	resolve.SetPageLimits(int(x.Config.GraphQL.GetInt64("default-first")), int(x.Config.GraphQL.GetInt64("max-first")))
 	resolve.SetShareCount(x.Config.GraphQL.GetBool("share-count"))
+	resolve.SetMutationLimit(int(x.Config.GraphQL.GetInt64("max-records")))
 	if x.Config.GraphQL.GetString("lambda-url") != "" {
 		graphqlLambdaUrl, err := url.Parse(x.Config.GraphQL.GetString("lambda-url"))
 		if err != nil {

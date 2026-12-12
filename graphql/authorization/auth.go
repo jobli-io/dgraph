@@ -310,7 +310,7 @@ func (c *CustomClaims) validateAudience() error {
 
 func (a *AuthMeta) ExtractCustomClaims(ctx context.Context) (*CustomClaims, error) {
 	if a == nil {
-		return &CustomClaims{}, nil
+		return withDerived(ctx, &CustomClaims{}), nil
 	}
 	// return CustomClaims containing jwt and authvariables.
 	md, _ := metadata.FromIncomingContext(ctx)
@@ -319,7 +319,8 @@ func (a *AuthMeta) ExtractCustomClaims(ctx context.Context) (*CustomClaims, erro
 		if a.ClosedByDefault {
 			return &CustomClaims{}, fmt.Errorf("a valid JWT is required but was not provided")
 		}
-		return &CustomClaims{}, nil
+		// what the engine worked out for the request holds for a caller with no token too
+		return withDerived(ctx, &CustomClaims{}), nil
 	}
 	if len(jwtToken) > 1 {
 		return nil, fmt.Errorf("invalid jwt auth token")
@@ -335,6 +336,43 @@ func (a *AuthMeta) ExtractCustomClaims(ctx context.Context) (*CustomClaims, erro
 			delete(claims.AuthVariables, k)
 		}
 	}
+	return withDerived(ctx, claims), nil
+}
+
+type settledClaimKey struct{}
+
+// WithSettledClaim returns a context whose requests see value under the claim name,
+// whatever their token says there. It is for the claims the engine settles itself, from
+// what the schema declares: the tenant's, once the resolver has let the request into a
+// tenant the token did not name outright (it named none, and the operation named one; or
+// it named it by its ID), so that rules read it as the tenant's name; and the claim that
+// shows flagged records, where the operation's own directive decides over it, so that a
+// rule that reads the claim itself follows the directive too. It adds to what the
+// context already carries.
+func WithSettledClaim(ctx context.Context, name string, value interface{}) context.Context {
+	if name == "" {
+		return ctx
+	}
+	had, _ := ctx.Value(settledClaimKey{}).(map[string]interface{})
+	all := make(map[string]interface{}, len(had)+1)
+	for k, v := range had {
+		all[k] = v
+	}
+	all[name] = value
+	return context.WithValue(ctx, settledClaimKey{}, all)
+}
+
+// withDerived puts what the context carries under DerivedPrefix among the claims, and
+// the claim the engine settled for the request.
+func withDerived(ctx context.Context, claims *CustomClaims) *CustomClaims {
+	if settled, _ := ctx.Value(settledClaimKey{}).(map[string]interface{}); len(settled) > 0 {
+		if claims.AuthVariables == nil {
+			claims.AuthVariables = make(map[string]interface{}, len(settled))
+		}
+		for name, value := range settled {
+			claims.AuthVariables[name] = value
+		}
+	}
 	if derived, _ := ctx.Value(derivedKey{}).(map[string]interface{}); len(derived) > 0 {
 		if claims.AuthVariables == nil {
 			claims.AuthVariables = make(map[string]interface{}, len(derived))
@@ -345,7 +383,7 @@ func (a *AuthMeta) ExtractCustomClaims(ctx context.Context) (*CustomClaims, erro
 			}
 		}
 	}
-	return claims, nil
+	return claims
 }
 
 // DerivedPrefix starts the name of an auth variable that no token can set: its

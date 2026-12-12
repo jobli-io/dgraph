@@ -206,7 +206,13 @@ func (mr *dgraphResolver) Resolve(ctx context.Context, m schema.Mutation) (*Reso
 	timer.Start()
 	defer timer.Stop()
 
+	again := sliceFallbackFor(m)
 	resolved, success := mr.rewriteAndExecute(ctx, m)
+	if !success && again != nil && refusedForTheLimit(mr.mutationRewriter) {
+		// Past the limit, and the schema says who carries a delete on: it is started in
+		// slices in place of being refused (soft_delete.go, startInSlices).
+		resolved, success = again.start(ctx, mr.executor)
+	}
 	resolverTrace.Dgraph = resolved.Extensions.Tracing.Execution.Resolvers[0].Dgraph
 	resolved.Extensions.Tracing.Execution.Resolvers[0] = resolverTrace
 	return resolved, success
@@ -273,6 +279,16 @@ func (r *idExistenceRes) UnmarshalJSON(data []byte) error {
 	r.OldValues = tempMap
 
 	return nil
+}
+
+// isTxnConflict says whether err is a transaction given up because another one wrote
+// what it wrote, between its start and its commit.
+func isTxnConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Transaction has been aborted") || strings.Contains(msg, "code = Aborted")
 }
 
 func (mr *dgraphResolver) rewriteAndExecute(
@@ -344,6 +360,13 @@ func (mr *dgraphResolver) rewriteAndExecute(
 			Err:        schema.PrependPath(err, mutation.ResponseName()),
 			Extensions: ext,
 		}
+	}
+
+	// An add given more records than the deployment's limit is refused before any of
+	// them is looked at (mutation_limit.go).
+	if limErr := checkAddLimit(ctx, mutation); limErr != nil {
+		return emptyResult(schema.GQLWrapLocationf(limErr, mutation.Location(),
+			"mutation %s failed", mutation.Name())), resolverFailed
 	}
 
 	// upserts stores rewritten []*UpsertMutation by Rewrite function. These mutations
@@ -517,6 +540,24 @@ func (mr *dgraphResolver) rewriteAndExecute(
 			}
 		}
 		mr.mutationRewriter.SetOldValue(UpdateMutationFilterVar, merged)
+		// a new record that is of one record only is written once for each record named
+		if apiece, ok := mr.mutationRewriter.(interface{ SetMatched([]string) }); ok {
+			uids := make([]string, 0, len(updateMutFilterResults))
+			for _, res := range updateMutFilterResults {
+				uids = append(uids, res.Uid)
+			}
+			apiece.SetMatched(uids)
+		}
+		// a trash{X} or restore{X} is asked about each record, not about them merged
+		if rows, ok := mr.mutationRewriter.(interface {
+			SetOldRows([]map[string]interface{})
+		}); ok && flagVerbOf(mutation) != "" {
+			each := make([]map[string]interface{}, 0, len(updateMutFilterResults))
+			for _, res := range updateMutFilterResults {
+				each = append(each, res.OldValues)
+			}
+			rows.SetOldRows(each)
+		}
 	}
 
 	var beforePayload []map[string]interface{}
@@ -624,6 +665,7 @@ func (mr *dgraphResolver) rewriteAndExecute(
 		if len(cascadeFields) > 0 && len(upserts) > 0 && upserts[0].Mutations != nil {
 			// --- fast path: extract UIDs from Func.UID on typed uid-function blocks ---
 			typeName := mutatedType.Name()
+			cascadeEx := mr.executor
 			var rootUIDs []string
 			for _, qry := range upserts[0].Query {
 				if qry.Func == nil || qry.Func.Name != "uid" || len(qry.Func.UID) == 0 {
@@ -652,17 +694,45 @@ func (mr *dgraphResolver) rewriteAndExecute(
 			if len(rootUIDs) > 0 && deleteRuleCanRefuse(ctx, mutation, mutatedType) {
 				rootUIDs = nil
 			}
+			// Nor are they the records it will delete if one of them is not of the type: the
+			// delete's own query filters by type, and these were read before that filter. The
+			// cascade follows predicates, and types share them through their interfaces, so
+			// an id of another type would have what it holds by a shared edge removed (its
+			// notes, say) while the record itself stayed. One id is enough to do it, so the
+			// ids a caller names are never taken as read: the pre-query answers with the
+			// records of the type that pass the rule, for one read.
+			rootUIDs = nil
 
 			// --- slow path: run the augmented pre-query for filter/bulk deletes ---
 			if len(rootUIDs) == 0 {
 				glog.V(2).Infof("CASCADE-DELETE: Initiating DQL 'SLOW-PATH' augmented Pre-Query resolution for Type -> %s", typeName)
 
 				preQuery := BuildCascadePreQuery(upserts[0].Query, MutationQueryVar, typeName)
+				// The delete's transaction starts here, with this read: what goes with the
+				// records is found, and the records are removed, at the one snapshot. Read at
+				// a time of its own, each query before the write would see what was committed
+				// since the one before it, and a record tied to a second owner in between
+				// would be removed as one that has none.
 				preResp, preErr := mr.executor.Execute(ctx,
-					&dgoapi.Request{Query: dgraph.AsString(preQuery), ReadOnly: true}, nil)
-				if preErr == nil && len(preResp.GetJson()) > 0 {
+					&dgoapi.Request{Query: dgraph.AsString(preQuery)}, nil)
+				if ts := preResp.GetTxn().GetStartTs(); preErr == nil && ts != 0 {
+					req.StartTs = ts
+					cascadeEx = atStartTs(mr.executor, ts)
+				}
+				// A delete that could not find what goes with it is not made: made without
+				// it, the records it owns would be left with nothing that owns them.
+				if preErr != nil {
+					return emptyResult(schema.GQLWrapf(preErr,
+							"mutation %s could not read what is deleted with its records", mutation.Name())),
+						resolverFailed
+				}
+				if len(preResp.GetJson()) > 0 {
 					var preResult map[string]interface{}
-					if json.Unmarshal(preResp.GetJson(), &preResult) == nil {
+					if err := json.Unmarshal(preResp.GetJson(), &preResult); err != nil {
+						return emptyResult(schema.GQLWrapf(err,
+								"mutation %s could not read what is deleted with its records", mutation.Name())),
+							resolverFailed
+					} else {
 						if arr, ok := preResult["cascadeRoots"].([]interface{}); ok {
 							for _, item := range arr {
 								if m, ok := item.(map[string]interface{}); ok {
@@ -677,32 +747,31 @@ func (mr *dgraphResolver) rewriteAndExecute(
 			}
 
 			if len(rootUIDs) > 0 {
-				customClaims, clErr := mutation.GetAuthMeta().ExtractCustomClaims(ctx)
-				if clErr == nil {
-					auth := schema.AuthCtx{AuthVariables: customClaims.AuthVariables}
-					var existingDeletes []interface{}
-					if json.Unmarshal(upserts[0].Mutations[0].DeleteJson, &existingDeletes) == nil {
-						// Reuse the delete rewriter's VariableGenerator so
-						// cascade-generated reverse-edge cleanup vars don't
-						// collide with variables already emitted by the rewriter.
-						var cascVarGen *VariableGenerator
-						if drw, ok := mr.mutationRewriter.(*deleteRewriter); ok {
-							cascVarGen = drw.VarGen
-						}
-						_ = cascVarGen // VarGen passed to CascadeDeleteCollector in future refactor
-						extended, cascErr := CascadeDeleteCollector(
-							ctx, mr.executor, auth, mutatedType, rootUIDs, existingDeletes)
-						if cascErr != nil {
-							return emptyResult(schema.GQLWrapf(cascErr,
-									"cascade delete collection failed for mutation %s", mutation.Name())),
-								resolverFailed
-						}
-
-						if b, mErr := json.Marshal(extended); mErr == nil {
-							upserts[0].Mutations[0].DeleteJson = b
-						}
-					}
+				// Each step that fails ends the delete: one made without its cascade leaves
+				// what the records own with nothing that owns it.
+				failed := func(err error) (*Resolved, bool) {
+					return emptyResult(schema.GQLWrapf(err,
+						"cascade delete collection failed for mutation %s", mutation.Name())), resolverFailed
 				}
+				customClaims, clErr := mutation.GetAuthMeta().ExtractCustomClaims(ctx)
+				if clErr != nil {
+					return failed(clErr)
+				}
+				auth := schema.AuthCtx{AuthVariables: customClaims.AuthVariables}
+				var existingDeletes []interface{}
+				if err := json.Unmarshal(upserts[0].Mutations[0].DeleteJson, &existingDeletes); err != nil {
+					return failed(err)
+				}
+				extended, cascErr := CascadeDeleteCollector(
+					ctx, cascadeEx, auth, mutatedType, rootUIDs, existingDeletes)
+				if cascErr != nil {
+					return failed(cascErr)
+				}
+				b, mErr := json.Marshal(extended)
+				if mErr != nil {
+					return failed(mErr)
+				}
+				upserts[0].Mutations[0].DeleteJson = b
 			}
 		}
 	}
@@ -786,6 +855,20 @@ func (mr *dgraphResolver) rewriteAndExecute(
 	authErr := authorizeNewNodes(ctx, mutation, mutResp.Uids, newNodes, mr.executor, mutResp.Txn)
 	if authErr != nil {
 		return emptyResult(schema.GQLWrapf(authErr, "mutation failed")), resolverFailed
+	}
+
+	// The deployment's limit on the records one mutation names (mutation_limit.go). Past
+	// it the upsert wrote nothing; the deferred abort ends the transaction.
+	if limErr := checkRecordLimit(ctx, mutation, result); limErr != nil {
+		return emptyResult(schema.GQLWrapLocationf(limErr, mutation.Location(),
+			"mutation %s failed", mutation.Name())), resolverFailed
+	}
+
+	// Soft delete: the refusals the upsert's own blocks answer with, and the owners of
+	// what was written (soft_delete.go). A refusal leaves the deferred abort to fire.
+	if sdErr := checkSoftDelete(ctx, mutation, mr.executor, mr.mutationRewriter, mutResp, newNodes, result); sdErr != nil {
+		return emptyResult(schema.GQLWrapLocationf(sdErr, mutation.Location(),
+			"mutation %s failed", mutation.Name())), resolverFailed
 	}
 
 	// @postValidate: run type-level post-mutation validation within the same
@@ -879,11 +962,28 @@ func (mr *dgraphResolver) rewriteAndExecute(
 	}
 	txnCtx, err := mr.executor.CommitOrAbort(ctx, mutResp.Txn)
 	if err != nil {
+		// Two requests that write the same records at once: one of them is not made. It
+		// is said in words a caller can act on, the same every time, in place of the
+		// transport's ("rpc error: code = Aborted desc = ..."). The sentence the
+		// transaction layer has always ended with is kept word for word: the clients
+		// that send a mutation again after a conflict know it by that sentence.
+		if isTxnConflict(err) {
+			return emptyResult(schema.GQLWrapLocationf(errors.New(
+				"another request changed the same records at the same time, and this one was not made. "+
+					"Transaction has been aborted. Please retry"),
+				mutation.Location(), "mutation %s failed", mutation.Name())), resolverFailed
+		}
 		return emptyResult(
 				schema.GQLWrapf(err, "mutation failed, couldn't commit transaction")),
 			resolverFailed
 	}
 	commit = true
+
+	// A restore or a delete for good that took the last record out of its soft delete
+	// unit takes the unit too (soft_delete.go).
+	if mutation.MutationType() == schema.DeleteMutation || mutation.SoftVerb() == schema.SoftVerbActions[1] {
+		removeEmptiedUnits(ctx, mutation, mr.executor, result)
+	}
 
 	// once committed, send async updates to configured webhooks, if any.
 	if mutation.HasLambdaOnMutate() {
@@ -927,7 +1027,8 @@ func (mr *dgraphResolver) rewriteAndExecute(
 				beforePayload = filteredBefore
 			}
 		}
-		go sendWebhookEvent(ctx, mutation, txnCtx.CommitTs, rootUIDs, newUids, beforePayload, afterPayload)
+		go sendWebhookEvent(ctx, mutation, txnCtx.CommitTs, rootUIDs, newUids, beforePayload, afterPayload,
+			softDeletedWith(mr.mutationRewriter, result))
 	}
 
 	// For delete mutation, we would have already populated qryResp if query field was requested.
@@ -1239,6 +1340,10 @@ func runPostValidate(
 		action = "add"
 	case schema.UpdateMutation:
 		action = "update"
+		// a trash{X} or restore{X} is held to the rules declared for it
+		if verb := mutation.SoftVerb(); verb != "" {
+			action = verb
+		}
 	default:
 		// DeleteMutation and others: skip silently.
 		return nil

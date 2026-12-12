@@ -53,6 +53,8 @@ const (
 	scopeDirective               = "scope"
 	oldValueDirective            = "oldValue"
 	cascadeDeleteDirective       = "cascadeDelete"
+	softDeleteDirective          = "softDelete"
+	restrictDeleteDirective      = "restrictDelete"
 	cascadeAuthDirective         = "cascadeAuth"
 	cascadeAuthPolicyDirective   = "cascadeAuthPolicy"
 	authVariablesDirective       = "authVariables"
@@ -74,9 +76,10 @@ const (
 	cascadeDirective = "cascade"
 	cascadeArg       = "fields"
 
-	cacheControlDirective = "cacheControl"
-	dryRunDirective       = "dryRun"
-	CacheControlHeader    = "Cache-Control"
+	cacheControlDirective   = "cacheControl"
+	dryRunDirective         = "dryRun"
+	includeDeletedDirective = "includeDeleted"
+	CacheControlHeader      = "Cache-Control"
 
 	// Directives to support Apollo Federation
 	apolloKeyDirective      = "key"
@@ -335,7 +338,9 @@ directive @dgraph(type: String, pred: String) on OBJECT | INTERFACE | FIELD_DEFI
 directive @id(interface: Boolean) on FIELD_DEFINITION
 directive @default(value: String, expr: String, evaluationOrder: Int, refOnly: Boolean, add: DgraphDefault, update: DgraphDefault) on FIELD_DEFINITION
 directive @transform(expr: String, evaluationOrder: Int, add: DgraphTransform, update: DgraphTransform) on FIELD_DEFINITION
-directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int, authMode: String) on FIELD_DEFINITION
+directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int, authMode: String, soft: Boolean, refuseIf: String, refuseReason: String) on FIELD_DEFINITION
+directive @softDelete(flag: String, at: String, unit: String, picked: String, required: Boolean, limit: Int, pending: String, includeClaim: String) on OBJECT | INTERFACE
+directive @restrictDelete on FIELD_DEFINITION
 input AuthVariable { key: String! value: [String!]! }
 directive @authVariables(vars: [AuthVariable!]!) on OBJECT | INTERFACE
 enum CascadeAuthVariableContext { self parent adaptive }
@@ -352,10 +357,10 @@ directive @cascadeAuth(operations: [CascadeAuthOperation!], depth: Int, bidirect
 directive @cascadeAuthPolicy(aggregation: String, skipBidirectional: Boolean, skip: Boolean, rule: String) on OBJECT | INTERFACE
 directive @bypassAuth(except: [String!], if: String) on FIELD_DEFINITION
 
-directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate]) on FIELD_DEFINITION | OBJECT | INTERFACE
-directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate]) on OBJECT | INTERFACE
+directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate], trash: [DgraphValidate], restore: [DgraphValidate]) on FIELD_DEFINITION | OBJECT | INTERFACE
+directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate], trash: [DgraphPostValidate], restore: [DgraphPostValidate]) on OBJECT | INTERFACE
 directive @referenceScope(claim: String!, path: String!) on OBJECT | INTERFACE
-directive @tenant(claim: String, name: String, discovery: [String!]) on OBJECT
+directive @tenant(claim: String, name: String, discovery: [String!], directive: String) on OBJECT
 directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
@@ -387,6 +392,7 @@ directive @lambdaOnMutate(add: Boolean, update: Boolean, delete: Boolean) on OBJ
 directive @passiveSubscription on FIELD_DEFINITION | FIELD
 directive @cacheControl(maxAge: Int!) on QUERY
 directive @dryRun(enabled: Boolean = false) on MUTATION
+directive @includeDeleted(enabled: Boolean = false) on QUERY | MUTATION | SUBSCRIPTION
 directive @generate(
 	query: GenerateQueryParams,
 	mutation: GenerateMutationParams,
@@ -407,11 +413,13 @@ directive @dgraph(type: String, pred: String) on OBJECT | INTERFACE | FIELD_DEFI
 directive @id(interface: Boolean) on FIELD_DEFINITION
 directive @default(value: String, expr: String, evaluationOrder: Int, refOnly: Boolean, add: DgraphDefault, update: DgraphDefault) on FIELD_DEFINITION
 directive @transform(expr: String, add: DgraphTransform, update: DgraphTransform) on FIELD_DEFINITION
-directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int) on FIELD_DEFINITION
-directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate]) on FIELD_DEFINITION
-directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate]) on OBJECT | INTERFACE
+directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int, soft: Boolean, refuseIf: String, refuseReason: String) on FIELD_DEFINITION
+directive @softDelete(flag: String, at: String, unit: String, picked: String, required: Boolean, limit: Int, pending: String, includeClaim: String) on OBJECT | INTERFACE
+directive @restrictDelete on FIELD_DEFINITION
+directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate], trash: [DgraphValidate], restore: [DgraphValidate]) on FIELD_DEFINITION
+directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate], trash: [DgraphPostValidate], restore: [DgraphPostValidate]) on OBJECT | INTERFACE
 directive @referenceScope(claim: String!, path: String!) on OBJECT | INTERFACE
-directive @tenant(claim: String, name: String, discovery: [String!]) on OBJECT
+directive @tenant(claim: String, name: String, discovery: [String!], directive: String) on OBJECT
 directive @grants on OBJECT | INTERFACE
 directive @access(scope: AccessScope!) on OBJECT | INTERFACE
 directive @scope(plane: ScopePlane!) on OBJECT | INTERFACE
@@ -727,6 +735,8 @@ var directiveValidators = map[string]directiveValidator{
 	postValidateDirective:      ValidatorNoOp, // type-level; compile-time expr check in postValidateDirectiveValidation (typeValidations)
 	oldValueDirective:          oldValueDirectiveValidation,
 	cascadeDeleteDirective:     cascadeDeleteDirectiveValidation,
+	restrictDeleteDirective:    restrictDeleteDirectiveValidation,
+	softDeleteDirective:        ValidatorNoOp, // type-level; checked across the schema in softDeleteDirectiveValidation
 	cascadeAuthDirective:       cascadeAuthDirectiveValidation,
 	authVariablesDirective:     ValidatorNoOp,
 	cascadeAuthPolicyDirective: ValidatorNoOp,
@@ -763,6 +773,7 @@ var directiveLocationMap = map[string]map[ast.DefinitionKind]bool{
 	referenceScopeDirective:      {ast.Object: true, ast.Interface: true},
 	tenantDirective:              {ast.Object: true},
 	grantsDirective:              {ast.Object: true, ast.Interface: true},
+	softDeleteDirective:          {ast.Object: true, ast.Interface: true},
 	accessDirective:              {ast.Object: true, ast.Interface: true},
 	scopeDirective:               {ast.Object: true, ast.Interface: true},
 	cascadeAuthPolicyDirective:   {ast.Object: true, ast.Interface: true},
@@ -1315,6 +1326,10 @@ func cleanSchema(sch *ast.Schema) {
 	i := 0 // helps us overwrite the array with valid entries.
 	for _, field := range sch.Mutation.Fields {
 		custom := field.Directives.ForName("custom")
+		// trash{T} and restore{T} stand for an update, so they go when the update does.
+		if v, ok := softVerbOf(sch, field); ok && !v.unit && sch.Types["Update"+v.typeName+"Input"] == nil {
+			continue
+		}
 		// We would only modify add/update
 		if custom != nil || !(strings.HasPrefix(field.Name, "add") || strings.HasPrefix(field.Name, "update")) {
 			sch.Mutation.Fields[i] = field
@@ -3078,10 +3093,12 @@ func addMutations(schema *ast.Schema, defn *ast.Definition, params *GenerateDire
 	}
 	if params.generateUpdateMutation {
 		addUpdateMutation(schema, defn)
+		addSoftDeleteMutations(schema, defn)
 	}
 	if params.generateDeleteMutation {
 		addDeleteMutation(schema, defn)
 	}
+	addSoftUnitMutations(schema, defn)
 }
 
 func createField(schema *ast.Schema, fld *ast.FieldDefinition) *ast.FieldDefinition {

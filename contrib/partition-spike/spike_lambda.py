@@ -247,6 +247,10 @@ def start(bundle, as_caller, notify=True, real=None, network=None, alpha=None, g
     if identity:
         # lambda's own identity at an alpha that runs with ACL: (user, password)
         env.update(DGRAPH_ACL_USER=identity[0], DGRAPH_ACL_PASSWORD=identity[1])
+    # dropping the partition of a workspace whose removal was asked for is off unless the
+    # stack is started with it on (graph/lambda/src/workspace_trash.js)
+    if os.environ.get("LAMBDA_WORKSPACE_DROP"):
+        env.update(LAMBDA_WORKSPACE_DROP=os.environ["LAMBDA_WORKSPACE_DROP"])
     if gateway_admin:
         # where lambda registers OAuth clients: a stand-in for the gateway's admin API
         env.update(GATEWAY_INTERNAL=gateway_admin, GATEWAY_INTERNAL_ADMIN_KEY="spike")

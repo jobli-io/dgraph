@@ -66,6 +66,12 @@ type AddRewriter struct {
 type UpdateRewriter struct {
 	setFrag *mutationFragment
 	delFrag *mutationFragment
+	// softDelete is what the last Rewrite added for a type's soft-delete flag (soft_delete.go).
+	softDelete *softDeletePlan
+	// sliceFallback is the slice size a soft delete is given when the mutation names
+	// none: set where a delete was refused for the limit and is started again in slices
+	// (startInSlices).
+	sliceFallback int
 	Rewriter
 }
 type deleteRewriter struct {
@@ -102,6 +108,20 @@ type xidMetadata struct {
 	seenUIDs map[string]bool
 	// variableOldValueMap stores the mapping of xidVariable -> the old object which contains that xid/id
 	variableOldValueMap map[string]map[string]interface{}
+	// softVerbRows holds, for a generated trash{X} or restore{X}, the old values of each
+	// record the mutation names, a record apiece: the verb's rules are asked about every
+	// one of them (rewriteObject), where an update is asked about them merged into one.
+	softVerbRows []map[string]interface{}
+	// matched holds the IDs of the records an update names, as read before it is
+	// rewritten: a new record that is of one record only is written once for each
+	// (owned_per_record.go).
+	matched []string
+	// flagVerb is the verb an update stands for when it writes the type's soft-delete
+	// flag itself (`set: {deleted: true}` is a trash, `false` a restore), and softVerb
+	// for a generated verb. Such an update is held to the rules for an update and, as
+	// the verb is, to the rules for that verb, of each record: the older spelling of a
+	// trash is no way round what a trash is held to.
+	flagVerb string
 	// forwardRefs records blank-node UIDs emitted as isRefOnly forward references,
 	// keyed by xidVariable (e.g. "User_3"). When a @default later adds the same XID
 	// to a node being created, the node's blank-node UID is unified with the forward
@@ -124,6 +144,10 @@ type xidMetadata struct {
 	pendingForwardRefs map[string]*pendingForwardRef
 	// isDryRun indicates whether the mutation operation has the @dryRun directive enabled.
 	isDryRun bool
+	// softVerb is "trash" or "restore" where the mutation is a generated trash{X} or
+	// restore{X}: the records it names are then held to the rules declared for that
+	// action, not to the rules for an update (schema/soft_delete.go).
+	softVerb string
 	// pendingScope and pendingChecks are the @referenceScope blocks noted while the
 	// payload is walked, and refScopes the ones sent with the existence queries, by
 	// block name (see reference_scope.go).
@@ -563,9 +587,18 @@ func (urw *UpdateRewriter) RewriteQueries(
 	// inverse fields, or @validate/@default that reference pre-existing node state
 	// (i.e. getFieldsForExistsQuery returns more than the baseline {uid, dgraph.type}).
 	filterQueryFields := getFieldsForExistsQuery(mutatedType)
-	if filterArg != nil && (len(filterQueryFields) > 2 || m.HasLambdaOnMutate()) {
+	// A filter that names one record by its ID names no more than one: there is nothing
+	// to write apiece, and nothing to read for it.
+	setObj, _ := setArg.(map[string]interface{})
+	filterObj, _ := filterArg.(map[string]interface{})
+	apiece := ownedOnUpdate(mutatedType, setObj) && len(idFilter(filterObj, mutatedType.IDField())) != 1
+	if filterArg != nil && (len(filterQueryFields) > 2 || m.HasLambdaOnMutate() || apiece) {
 		obj := filterArg.(map[string]interface{})
-		if len(obj) != 0 {
+		// A trash{X} or restore{X} is asked for whatever the filter: its rules are about
+		// each record it names, and a filter that names them all names them none the less.
+		// So is an update of a type that may make a record of one record only: it is
+		// written once for each record named, and they are read here.
+		if len(obj) != 0 || flagVerbOf(m) != "" || apiece {
 			dgQuery := &dql.GraphQuery{
 				Attr: UpdateMutationFilterVar,
 			}
@@ -580,15 +613,33 @@ func (urw *UpdateRewriter) RewriteQueries(
 			authRw := &authRewriter{
 				authVariables: customClaims.AuthVariables,
 				varGen:        urw.VarGen,
-				selector:      updateAuthSelector,
+				selector:      updateSelector(ctx),
 				parentVarName: m.MutatedType().Name() + "Root",
 				mutVarCache:   &updateAuthVarCache,
 				forceForward:  true,
-				grants:        mutationGrants(ctx, customClaims.AuthVariables, m.MutatedType(), updateAuthSelector, true),
+				grants:        mutationGrants(ctx, customClaims.AuthVariables, m.MutatedType(), updateSelector(ctx), true),
 			}
 			authRw.hasAuthRules = hasAuthRules(m.QueryField(), authRw)
 
 			_, varQry := addFilter(dgQuery, mutatedType, obj, authRw, m.Alias())
+			// the records a verb names are the ones in the other state, here as in the write
+			andSoftVerbState(m, dgQuery)
+			// Past the limit the mutation is refused whatever its rules say: the values of
+			// one record more than the limit are all that is read to know it.
+			if limit := recordLimit(ctx); limit > 0 {
+				if dgQuery.Args == nil {
+					dgQuery.Args = map[string]string{}
+				}
+				if _, paged := dgQuery.Args["first"]; !paged {
+					dgQuery.Args["first"] = strconv.Itoa(limit + 1)
+				}
+			} else if len(obj) == 0 && flagVerbOf(m) == "" {
+				// read only to know the records by: no more than are written for apiece
+				if dgQuery.Args == nil {
+					dgQuery.Args = map[string]string{}
+				}
+				dgQuery.Args["first"] = strconv.Itoa(ownedPerRecordMax + 1)
+			}
 
 			ret = append(ret, dgQuery)
 			ret = append(ret, varQry...)
@@ -670,6 +721,23 @@ func (urw *UpdateRewriter) SetOldValue(
 		return
 	}
 	urw.XidMetadata.SetOldValue(key, value)
+}
+
+// SetOldRows gives the rewriter the old values of each record an update names, a record
+// apiece. Only a generated trash{X} or restore{X} reads them.
+func (urw *UpdateRewriter) SetOldRows(rows []map[string]interface{}) {
+	if urw == nil || urw.XidMetadata == nil {
+		return
+	}
+	urw.XidMetadata.softVerbRows = rows
+}
+
+// SetMatched gives the rewriter the IDs of the records an update names.
+func (urw *UpdateRewriter) SetMatched(uids []string) {
+	if urw == nil || urw.XidMetadata == nil {
+		return
+	}
+	urw.XidMetadata.matched = uids
 }
 
 // GetOldValueMap returns the pre-mutation @oldValue data.
@@ -939,6 +1007,8 @@ func (urw *UpdateRewriter) Rewrite(
 	xidMetadata := urw.XidMetadata
 	if xidMetadata != nil {
 		xidMetadata.isDryRun = m.IsDryRun()
+		xidMetadata.softVerb = m.SoftVerb()
+		xidMetadata.flagVerb = flagVerbOf(m)
 	}
 
 	inp := m.ArgValue(schema.InputArgName).(map[string]interface{})
@@ -978,16 +1048,17 @@ func (urw *UpdateRewriter) Rewrite(
 	authRw := &authRewriter{
 		authVariables: customClaims.AuthVariables,
 		varGen:        varGen,
-		selector:      updateAuthSelector,
+		selector:      updateSelector(ctx),
 		parentVarName: m.MutatedType().Name() + "Root",
 		mutVarCache:   &updateMutAuthVarCache,
 		forceForward:  true,
-		grants:        mutationGrants(ctx, customClaims.AuthVariables, m.MutatedType(), updateAuthSelector, true),
+		grants:        mutationGrants(ctx, customClaims.AuthVariables, m.MutatedType(), updateSelector(ctx), true),
 	}
 	authRw.hasAuthRules = hasAuthRules(m.QueryField(), authRw)
 
-	queries = append(queries, RewriteUpsertQueryFromMutation(
-		m, authRw, MutationQueryVar, m.Name(), "")...)
+	rootQueries := RewriteUpsertQueryFromMutation(m, authRw, MutationQueryVar, m.Name(), "")
+	softVerbState(m, rootQueries)
+	queries = append(queries, rootQueries...)
 	srcUID := MutationQueryVarUID
 	objDel, okDelArg := delArg.(map[string]interface{})
 	objSet, okSetArg := setArg.(map[string]interface{})
@@ -1089,6 +1160,11 @@ func (urw *UpdateRewriter) Rewrite(
 		}
 		if hasRealUpdate {
 			urw.setFrag.conditions = append(urw.setFrag.conditions, updateMutationCondition)
+			// a new record that is of one record only is written once for each record
+			// the update names, not once for them all (owned_per_record.go)
+			apieceQueries, apiece, errApiece := ownedPerRecord(mutatedType, urw.setFrag, xidMetadata.matched,
+				fmt.Sprintf("@if(%s)", strings.Join(urw.setFrag.conditions, " AND ")))
+			retErrors = schema.AppendGQLErrs(retErrors, errApiece)
 			mutSet, errSet := mutationFromFragment(
 				urw.setFrag,
 				func(frag *mutationFragment) ([]byte, error) {
@@ -1106,6 +1182,8 @@ func (urw *UpdateRewriter) Rewrite(
 			}
 			retErrors = schema.AppendGQLErrs(retErrors, errSet)
 			queries = append(queries, urw.setFrag.queries...)
+			mutations = append(mutations, apiece...)
+			queries = append(queries, apieceQueries...)
 		}
 	}
 
@@ -1133,6 +1211,48 @@ func (urw *UpdateRewriter) Rewrite(
 	if urw.delFrag != nil {
 		copyTypeMap(urw.delFrag.newNodes, newNodes)
 	}
+
+	// The flag and the unit of a record in the Trash are not taken off with `remove`: that
+	// would bring the record back past everything a restore is held to (its owners, its
+	// rules), with its unit still holding it.
+	if err := refuseRemoveOfSoftState(mutatedType, urw.delFrag); err != nil {
+		return ret, schema.AsGQLErrors(err)
+	}
+	for _, frag := range []*mutationFragment{urw.setFrag, urw.delFrag} {
+		if err := refuseThroughInterface(m, frag); err != nil {
+			return ret, schema.AsGQLErrors(err)
+		}
+	}
+
+	// An update that writes the type's soft-delete flag takes the records it owns with
+	// it, or is held to its owners (soft_delete.go). Only where the update itself runs.
+	urw.softDelete = nil
+	if len(mutations) > 0 && retErrors == nil && definesVar(queries, MutationQueryVar) {
+		if plan := planSoftDelete(mutatedType, urw.setFrag); plan != nil {
+			plan.first = sliceArg(m)
+			if m.ArgValue(schema.SoftSliceArg) != nil && plan.first <= 0 {
+				return ret, schema.AsGQLErrors(errors.Errorf("%s must be more than 0", schema.SoftSliceArg))
+			}
+			if plan.first == 0 && plan.setting {
+				plan.first = urw.sliceFallback
+			}
+			root, _ := urw.setFrag.fragment.(map[string]interface{})
+			softQueries, softMutations, err := plan.upsertParts(root,
+				fmt.Sprintf("@if(%s)", updateMutationCondition))
+			if err != nil {
+				return ret, schema.AsGQLErrors(err)
+			}
+			queries = append(queries, softQueries...)
+			mutations = append(mutations, softMutations...)
+			if plan.guard != "" {
+				for _, m := range mutations {
+					m.Cond = andCond(m.Cond, plan.guard)
+				}
+			}
+			urw.softDelete = plan
+		}
+	}
+	limitRecords(ctx, queries, mutations)
 
 	if len(mutations) > 0 {
 		ret = append(ret, &UpsertMutation{
@@ -1332,7 +1452,7 @@ func extractMutationFilter(m schema.Mutation) map[string]interface{} {
 		if ok {
 			filter, _ = input["filter"].(map[string]interface{})
 		}
-	} else if mutationType == schema.DeleteMutation {
+	} else if mutationType == schema.DeleteMutation || mutationType == schema.SoftSliceMutation {
 		filter, _ = m.ArgValue("filter").(map[string]interface{})
 	}
 	return filter
@@ -1463,6 +1583,10 @@ func (drw *deleteRewriter) Rewrite(
 			m.MutationType())
 	}
 
+	if err := refuseThroughInterface(m, nil); err != nil {
+		return nil, err
+	}
+
 	customClaims, err := m.GetAuthMeta().ExtractCustomClaims(ctx)
 	if err != nil {
 		return nil, err
@@ -1502,6 +1626,12 @@ func (drw *deleteRewriter) Rewrite(
 		Query:     dgQry,
 		Mutations: []*dgoapi.Mutation{{DeleteJson: b}},
 	}}
+	// A type that must be flagged before it is deleted for good (soft_delete.go).
+	guardDeleteOfUnflagged(m.MutatedType(), upserts[0])
+	noteUnitsOfDelete(m.MutatedType(), upserts[0])
+	limitRecords(ctx, upserts[0].Query, upserts[0].Mutations)
+	// A type with an edge that other nodes depend on (restrict_delete.go).
+	guardRestrictedDelete(m.MutatedType(), upserts[0])
 
 	// If the mutation had the query field, then we also need to query the nodes which are going to
 	// be deleted before they are deleted. Let's add a query to do that.
@@ -3003,12 +3133,49 @@ func rewriteObject(
 	// We can now validate the values before mutation.
 
 	oldValue := xidMetadata.variableOldValueMap[variable] // retrieve the old value
-	for _, err := range typ.ValidateObject(action, obj, authCtx, oldValue, objDel) {
-		retErrors = append(retErrors, errors.Errorf("Type %s; %s", typ.Name(), err.Error()))
+	ruleAction := action
+	// An update is asked about the records it names merged into one. A trash{X} or a
+	// restore{X} is asked about each: its rules say which records may go to the Trash
+	// (an ad that is live may not), and merged, one record that may would carry the rest.
+	merged := []map[string]interface{}{oldValue}
+	each := merged
+	// passes are the rules the object is held to, and the records each is asked about.
+	type pass struct {
+		action  string
+		befores []map[string]interface{}
 	}
-	for _, field := range typ.Fields() {
-		for _, err := range field.ValidateValue(action, typ.Name(), obj, authCtx, oldValue, objDel) {
-			retErrors = append(retErrors, errors.Errorf("Type %s; %s", typ.Name(), err.Error()))
+	passes := []pass{{action, merged}}
+	if atTopLevel && action == defaultDirectiveUpdateAct && xidMetadata.flagVerb != "" {
+		if len(xidMetadata.softVerbRows) > 0 {
+			each = xidMetadata.softVerbRows
+		}
+		if xidMetadata.softVerb != "" {
+			// a generated verb: its own rules, of each record, and no other
+			ruleAction = xidMetadata.softVerb
+			passes = []pass{{ruleAction, each}}
+		} else {
+			// an update that writes the flag: the rules for an update, and the verb's
+			passes = append(passes, pass{xidMetadata.flagVerb, each})
+		}
+	}
+	// what refuses many records is told once, and no more than a few refusals are listed
+	told := map[string]bool{}
+	refuse := func(err error) {
+		if msg := err.Error(); !told[msg] && len(told) < 10 {
+			told[msg] = true
+			retErrors = append(retErrors, errors.Errorf("Type %s; %s", typ.Name(), msg))
+		}
+	}
+	for _, p := range passes {
+		for _, before := range p.befores {
+			for _, err := range typ.ValidateObject(p.action, obj, authCtx, before, objDel) {
+				refuse(err)
+			}
+			for _, field := range typ.Fields() {
+				for _, err := range field.ValidateValue(p.action, typ.Name(), obj, authCtx, before, objDel) {
+					refuse(err)
+				}
+			}
 		}
 	}
 

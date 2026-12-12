@@ -89,11 +89,28 @@ func schemaValidateHandler() http.Handler {
 		sch := readRequest(w, r)
 		w.Header().Set("Content-Type", "application/json")
 
-		err := admin.SchemaValidate(string(sch))
-		if err == nil {
-			w.WriteHeader(http.StatusOK)
-			x.SetStatus(w, "success", "Schema is valid")
-			return
+		// ?check=references asks for the check a release makes before it deploys anything:
+		// the required references a delete can leave with nothing. It reads the schema and
+		// calls nothing, where a load tries out the expressions that call lambda, so it can
+		// be asked while the lambda of the release is not out yet. It does not say that the
+		// schema loads. The answer names the check, so that a caller can tell it from the
+		// answer of an alpha that does not know the option.
+		var err error
+		switch check := r.URL.Query().Get("check"); check {
+		case "":
+			if err = admin.SchemaValidate(string(sch)); err == nil {
+				w.WriteHeader(http.StatusOK)
+				x.SetStatus(w, "success", "Schema is valid")
+				return
+			}
+		case "references":
+			if err = admin.SchemaRequiredReferences(string(sch)); err == nil {
+				w.WriteHeader(http.StatusOK)
+				x.SetStatus(w, "success", "No required reference can be left with nothing")
+				return
+			}
+		default:
+			err = fmt.Errorf("unknown check %q: the only one is references", check)
 		}
 
 		w.WriteHeader(http.StatusBadRequest)

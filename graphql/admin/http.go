@@ -14,6 +14,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,7 +146,17 @@ func (gs *graphqlSubscription) Subscribe(
 	ctx context.Context,
 	document,
 	operationName string,
-	variableValues map[string]interface{}) (<-chan interface{}, error) {
+	variableValues map[string]interface{}) (payloads <-chan interface{}, err error) {
+
+	// The websocket library calls this on a goroutine of its own with nothing to recover
+	// a panic, which would end the process for every caller. Whatever goes wrong in
+	// starting one subscription ends that subscription.
+	defer func() {
+		if r := recover(); r != nil {
+			glog.Errorf("panic while starting a subscription: %v\n%s", r, debug.Stack())
+			payloads, err = nil, errors.New("internal error: the subscription could not be started")
+		}
+	}()
 
 	reqHeader := http.Header{}
 	// library (graphql-transport-ws) passes the headers which are part of the INIT payload to us

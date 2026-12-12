@@ -50,6 +50,11 @@ func TestAdminMutationMiddlewareConfig(t *testing.T) {
 		// createTenantAuth: must include CreateTenantAuthMW4Mutation, which lets in a
 		// superadmin or one of the deployment's services and nobody else
 		createTenantAuth bool
+		// removeTenantAuth: must include RemoveTenantAuthMW4Mutation, which lets in a
+		// cluster admin and a service that removes tenants. The resolver then holds the
+		// service to a namespace whose removal was asked for (deleteNamespace in
+		// namespace.go); a cluster admin may drop any.
+		removeTenantAuth bool
 		// aclOnly: must include AclOnlyMW4Mutation
 		aclOnly bool
 	}
@@ -72,7 +77,7 @@ func TestAdminMutationMiddlewareConfig(t *testing.T) {
 
 		// Superadmin + ACL — namespace lifecycle mutations.
 		"addNamespace":    {desc: "namespace creation", ipWhitelist: true, createTenantAuth: true, aclOnly: true},
-		"deleteNamespace": {desc: "namespace deletion", ipWhitelist: true, superAdminAuth: true, aclOnly: true},
+		"deleteNamespace": {desc: "namespace deletion", ipWhitelist: true, removeTenantAuth: true, aclOnly: true},
 		"resetPassword":   {desc: "password reset", ipWhitelist: true, superAdminAuth: true, aclOnly: true},
 
 		// Guardian auth — standard admin operations.
@@ -108,6 +113,12 @@ func TestAdminMutationMiddlewareConfig(t *testing.T) {
 			if req.createTenantAuth {
 				assert.Truef(t, containsMW(mws, resolve.CreateTenantAuthMW4Mutation),
 					"mutation %q (%s) must include CreateTenantAuthMW4Mutation", mutation, req.desc)
+				assert.Falsef(t, containsMW(mws, resolve.GuardianOfTheGalaxyAuthMW4Mutation),
+					"mutation %q (%s) is open to a service: a superadmin-only check beside it would shut the service out", mutation, req.desc)
+			}
+			if req.removeTenantAuth {
+				assert.Truef(t, containsMW(mws, resolve.RemoveTenantAuthMW4Mutation),
+					"mutation %q (%s) must include RemoveTenantAuthMW4Mutation", mutation, req.desc)
 				assert.Falsef(t, containsMW(mws, resolve.GuardianOfTheGalaxyAuthMW4Mutation),
 					"mutation %q (%s) is open to a service: a superadmin-only check beside it would shut the service out", mutation, req.desc)
 			}

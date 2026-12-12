@@ -139,7 +139,7 @@ func (r *RequestResolver) resolveListAndCount(ctx context.Context, list, count s
 	if countFirst {
 		fields = []schema.Field{count, list}
 	}
-	qry := dgraph.AsString(joined)
+	qry := dgraph.AsString(inlinePlainSelections(joined))
 
 	dgraphDuration := &schema.LabeledOffsetDuration{Label: "query"}
 	trace := func(q schema.Query) *schema.ResolverTrace {

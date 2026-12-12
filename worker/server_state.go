@@ -40,7 +40,7 @@ const (
 		`max-retries=10; max-pending-queries=10000; shared-instance=false; type-filter-uid-limit=10`
 	ZeroLimitsDefaults = `uid-lease=0; refill-interval=30s; disable-admin-http=false;`
 	GraphQLDefaults    = `introspection=true; debug=false; extensions=true; poll-interval=1s; ` +
-		`lambda-url=; default-first=0; max-first=0; share-count=false;`
+		`lambda-url=; default-first=0; max-first=0; max-records=0; share-count=false;`
 	CacheDefaults        = `size-mb=4096; percentage=40,40,20; remove-on-update=false`
 	FeatureFlagsDefaults = `normalize-compatibility-mode=; enable-detailed-metrics=false; log-slow-query-threshold=0; partition-namespaces=false; ` +
 		`partition-resolver=header; partition-claim=ws; partition-dir-ttl=30s; ` +

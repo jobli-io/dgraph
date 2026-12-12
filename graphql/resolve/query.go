@@ -131,7 +131,8 @@ func (qr *queryResolver) rewriteAndExecute(ctx context.Context, query schema.Que
 		return emptyResult(schema.GQLWrapf(err, "couldn't rewrite query %s",
 			query.ResponseName()))
 	}
-	qry := dgraph.AsString(dgQuery)
+	// a test of the record alone is asked where the record is read (plan_inline.go)
+	qry := dgraph.AsString(inlinePlainSelections(dgQuery))
 	queryTimer := newtimer(ctx, &dgraphQueryDuration.OffsetDuration)
 	queryTimer.Start()
 	// For groupBy queries we need the raw DQL-form JSON (containing the

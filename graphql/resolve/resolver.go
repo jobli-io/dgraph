@@ -277,13 +277,27 @@ func (rf *resolverFactory) WithConventionResolvers(
 
 	for _, m := range s.Mutations(schema.UpdateMutation) {
 		rf.WithMutationResolver(m, func(m schema.Mutation) MutationResolver {
-			return NewDgraphResolver(fns.Urw(), fns.Ex)
+			// The trash and restore of a partition's tenant close and open the
+			// partition (partition_trash.go).
+			return withTenantTrash(m, NewDgraphResolver(fns.Urw(), fns.Ex), fns.Ex)
 		})
 	}
 
 	for _, m := range s.Mutations(schema.DeleteMutation) {
 		rf.WithMutationResolver(m, func(m schema.Mutation) MutationResolver {
-			return NewDgraphResolver(fns.Drw, fns.Ex)
+			// The delete of a soft delete unit, asked for in slices (soft_delete_slice.go).
+			if isSoftSliceDelete(m) {
+				return NewSoftSliceResolver(fns)
+			}
+			// The delete of a partition's tenant asks for the partition's removal
+			// (partition_trash.go).
+			return withTenantTrash(m, NewDgraphResolver(fns.Drw, fns.Ex), fns.Ex)
+		})
+	}
+
+	for _, m := range s.Mutations(schema.SoftSliceMutation) {
+		rf.WithMutationResolver(m, func(m schema.Mutation) MutationResolver {
+			return NewSoftSliceResolver(fns)
 		})
 	}
 
@@ -524,6 +538,26 @@ func (r *RequestResolver) Resolve(ctx context.Context, gqlReq *schema.Request) (
 
 	op, err := r.schema.Operation(gqlReq)
 	if err != nil {
+		resp.Errors = schema.AsGQLErrors(err)
+		return
+	}
+
+	// The tenant the operation names itself (the schema's tenant directive): the
+	// resolver is asked again with it, and decides whether it stands beside the token.
+	if named := op.TenantSelection(); named != "" {
+		if ctx, err = x.ResolveTenant(x.WithTenantSelection(ctx, named)); err != nil {
+			resp.Errors = schema.AsGQLErrors(err)
+			return
+		}
+	}
+
+	// Whether this request sees the records a soft delete has flagged: its own
+	// @includeDeleted, else its token's claim, else not (soft_delete_visibility.go).
+	ctx = withIncludeFlagged(ctx, r.schema, op)
+
+	// A request let into a partition whose tenant is in the Trash may read the tenant
+	// and restore or remove it, and nothing else (partition_trash.go).
+	if err := checkTenantInTrash(ctx, r.schema, op); err != nil {
 		resp.Errors = schema.AsGQLErrors(err)
 		return
 	}

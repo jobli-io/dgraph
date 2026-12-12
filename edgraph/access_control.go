@@ -68,6 +68,17 @@ const (
 	// service that signs a tenant up makes its partition, and it should be able to do
 	// that without also being able to drop the cluster. A cluster admin holds it too.
 	CapCreateTenant
+
+	// CapRemoveTenant is the authority to list the namespaces whose removal has been
+	// asked for, or whose tenant is in the Trash, and to drop one whose removal has been
+	// asked for. It is not the authority to drop any other namespace.
+	//
+	// The removal of a partition is asked for by a delete of its tenant's record that
+	// the schema's own rules allowed (graphql/resolve/partition_trash.go). The service
+	// that then removes what the tenant holds elsewhere and drops the partition needs
+	// no more than this, and should not be able to drop a tenant nobody asked to
+	// remove. A cluster admin holds it too, and may drop any namespace as before.
+	CapRemoveTenant
 )
 
 func (c Capability) String() string {
@@ -82,6 +93,8 @@ func (c Capability) String() string {
 		return "lease-uids"
 	case CapCreateTenant:
 		return "create-tenant"
+	case CapRemoveTenant:
+		return "remove-tenant"
 	}
 	return "unknown-capability"
 }

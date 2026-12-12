@@ -87,7 +87,16 @@ func (s *schema) Operation(req *Request) (Operation, error) {
 
 	// recursively expand fragments in operation as selection set fields
 	for _, s := range op.SelectionSet {
-		recursivelyExpandFragmentSelections(s.(*ast.Field), operation)
+		// A fragment at the root of an operation (`query { ...F }`, `{ ... on Query { q } }`)
+		// is valid GraphQL and is not resolved here. It is refused as an error: taken as a
+		// field it is a panic, and on the websocket path nothing recovers one, so a single
+		// message from a caller with no token would end the process.
+		root, ok := s.(*ast.Field)
+		if !ok {
+			return nil, errors.Errorf("a fragment at the root of an operation is not supported: " +
+				"select the fields of the operation directly")
+		}
+		recursivelyExpandFragmentSelections(root, operation)
 	}
 
 	return operation, nil

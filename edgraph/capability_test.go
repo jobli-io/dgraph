@@ -58,6 +58,15 @@ var capabilitySites = map[string]Capability{
 	// has no business deleting one or dropping the cluster. The gRPC CreateNamespace
 	// above stays an administrator's.
 	"graphql/resolve/middlewares.go:resolveCreateTenantAuth": CapCreateTenant,
+	// Dropping a namespace, and listing the ones in the Trash, from the admin API. Not
+	// CapClusterAdmin: where each tenant is a partition, the service that carries out a
+	// removal drops the partition, and it has no business with the rest of the cluster.
+	// The capability only opens the door. Inside it, resolveDeleteNamespace asks for
+	// CapClusterAdmin to drop any namespace; a caller without it may drop only one
+	// whose removal was asked for by a delete of the tenant that its own rule allowed.
+	// The gRPC DropNamespace above stays an administrator's.
+	"graphql/resolve/middlewares.go:resolveRemoveTenantAuth": CapRemoveTenant,
+	"graphql/admin/namespace.go:resolveDeleteNamespace":      CapClusterAdmin,
 	// Leasing UIDs. Not administration: `dgraph live` does it on every run, which is
 	// why it is not CapClusterAdmin.
 	"edgraph/zero.go:AllocateIDs": CapLeaseUIDs,
@@ -196,6 +205,7 @@ var capabilityNames = map[string]Capability{
 	"CapAssumeTenant": CapAssumeTenant,
 	"CapLeaseUIDs":    CapLeaseUIDs,
 	"CapCreateTenant": CapCreateTenant,
+	"CapRemoveTenant": CapRemoveTenant,
 }
 
 func TestEveryCapabilitySiteIsDeclared(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -44,8 +45,22 @@ func CascadeDeleteCollector(
 		visited[uid] = true
 	}
 
-	var collect func(typ schema.Type, uids []string, remainingDepth int) error
-	collect = func(typ schema.Type, uids []string, remainingDepth int) error {
+	// taken holds the records the cascade removes, by the type of the edge that reached
+	// them. A record is tied to more than what it was reached from (a score to its
+	// assessment as well as its criterion), so what points at each is untied once the
+	// whole set is known (removeReferencesInto).
+	taken := map[string][]string{}
+	takenTypes := map[string]schema.Type{}
+	// ownedTaken counts the owned records, of types with a Trash, the delete takes.
+	ownedTaken := 0
+
+	// held says whether the records being walked were reached from the root over owned
+	// edges only. While that holds, a live owned record stops the delete. Once the walk
+	// has crossed a plain @cascadeDelete edge, a container (a workspace, a group) is
+	// being removed with all it holds, and what its records own goes with them, live or
+	// not.
+	var collect func(typ schema.Type, uids []string, remainingDepth int, held bool) error
+	collect = func(typ schema.Type, uids []string, remainingDepth int, held bool) error {
 		if len(uids) == 0 || remainingDepth == 0 {
 			return nil
 		}
@@ -62,7 +77,13 @@ func CascadeDeleteCollector(
 		// the concrete type name ("Note.hasCreateRecord") which yields no results.
 		fieldSelects := make([]string, 0, len(fields))
 		for _, f := range fields {
-			fieldSelects = append(fieldSelects, fmt.Sprintf("%s { uid }", f.DgraphPredicate()))
+			selection := "uid"
+			if cfg := f.CascadeDeleteConfig(); cfg != nil && cfg.Soft {
+				if child := f.Type().SoftDelete(); child != nil {
+					selection = fmt.Sprintf("uid %s: %s", softFlagAlias, child.FlagPred)
+				}
+			}
+			fieldSelects = append(fieldSelects, fmt.Sprintf("%s { %s }", f.DgraphPredicate(), selection))
 		}
 		query := fmt.Sprintf("{ q(func: uid(%s)) { uid %s } }",
 			strings.Join(uids, ", "),
@@ -95,8 +116,12 @@ func CascadeDeleteCollector(
 				nextDepth--
 			}
 
-			// Collect candidate UIDs from the query result for this field.
+			// Collect candidate UIDs from the query result for this field. A record held
+			// by two of the parents is a candidate once.
 			var candidateUIDs []string
+			seen := map[string]bool{}
+			// liveItems: the candidates of an item edge that are not in the Trash
+			liveItems := map[string]bool{}
 			dgPred := f.DgraphPredicate() // e.g. "NoteOwner.hasNote" or "Group.hasCandidate"
 
 			// The orphan-check scope must be the type that DECLARES the predicate
@@ -124,8 +149,26 @@ func CascadeDeleteCollector(
 						continue
 					}
 					uid, _ := child["uid"].(string)
-					if uid == "" || visited[uid] {
+					if uid == "" || visited[uid] || seen[uid] {
 						continue
+					}
+
+					// An owned record goes for good only once it is flagged: a delete
+					// of its owner does not take a live record with it. An item is asked
+					// once it is known which items go at all (below): a live one that
+					// another record holds stays, and is no reason to refuse.
+					if held && cfg.Soft && f.Type().SoftDelete() != nil && cfg.OnlyIfOrphan {
+						if isFlagged, _ := child[softFlagAlias].(bool); !isFlagged {
+							liveItems[uid] = true
+						}
+					} else if held && cfg.Soft && f.Type().SoftDelete() != nil {
+						if isFlagged, _ := child[softFlagAlias].(bool); !isFlagged {
+							// neither record is named: they are owned by what the caller named,
+							// and the caller may not be one who reads them
+							return fmt.Errorf(
+								"%s cannot be deleted for good while a %s it owns, or that something it owns owns, is not deleted",
+								mutatedType.Name(), f.Type().Name())
+						}
 					}
 
 					// Apply CEL filter if configured.
@@ -142,19 +185,29 @@ func CascadeDeleteCollector(
 						}
 					}
 
-					// Apply orphan check if configured.
-					if cfg.OnlyIfOrphan {
-						parentUID, _ := parentNode["uid"].(string)
-						orphan, err := isOrphanNode(ctx, executor, uid, dgPred, orphanCheckType, parentUID, cfg.OnlyIfOrphanScope)
-						if err != nil {
-							return err
-						}
-						if !orphan {
-							continue
-						}
-					}
-
+					seen[uid] = true
 					candidateUIDs = append(candidateUIDs, uid)
+				}
+			}
+
+			// Apply the orphan check if configured: asked once for all the candidates of
+			// the field, not once a candidate.
+			if cfg.OnlyIfOrphan && len(candidateUIDs) > 0 {
+				candidateUIDs, err = orphansAmong(ctx, executor, f, orphanCheckType, candidateUIDs, uids, visited,
+					cfg.OnlyIfOrphanScope)
+				if err != nil {
+					return err
+				}
+			}
+
+			// An item that nothing else holds, and is not in the Trash, under a record that
+			// is being deleted for good from it: it was tied to the record after the record
+			// went to the Trash. It is not taken with it.
+			for _, uid := range candidateUIDs {
+				if liveItems[uid] {
+					return fmt.Errorf(
+						"%s cannot be deleted for good while a %s only it holds is not deleted",
+						mutatedType.Name(), f.Type().Name())
 				}
 			}
 
@@ -163,19 +216,38 @@ func CascadeDeleteCollector(
 			}
 
 			// Apply auth mode to determine which UIDs are actually deletable.
-			authorizedUIDs, err := applyAuthMode(ctx, executor, auth, f.Type(), candidateUIDs, cfg.AuthMode)
+			authorizedUIDs, err := applyAuthMode(ctx, executor, auth, f.Type(), candidateUIDs, cfg.AuthMode,
+				deleteAuthSelector, "delete")
 			if err != nil {
 				return fmt.Errorf("authMode %q check failed for %s: %w", cfg.AuthMode, f.Type().Name(), err)
 			}
 
+			// The records a record owns go with it in the one transaction, so they are held
+			// to the deployment's limit on what one mutation takes, counted together.
+			// Past it the delete is refused before anything is written: what is in the
+			// Trash under one record that large is removed through its unit, in slices.
+			// Parts are not counted: they are a record's own, and go with it whatever
+			// their number.
+			if held && cfg.Soft && f.Type().SoftDelete() != nil {
+				ownedTaken += len(authorizedUIDs)
+				if limit := recordLimit(ctx); limit > 0 && ownedTaken > limit {
+					return fmt.Errorf("%s cannot be deleted for good in one call: it owns more than %d records "+
+						"in the Trash. Delete what its deletion holds in slices (`%s`), and it goes with them",
+						mutatedType.Name(), limit, schema.SoftSliceArg)
+				}
+			}
 			for _, uid := range authorizedUIDs {
 				visited[uid] = true
 				deletes = append(deletes, map[string]interface{}{"uid": uid})
 			}
+			if len(authorizedUIDs) > 0 {
+				taken[f.Type().Name()] = append(taken[f.Type().Name()], authorizedUIDs...)
+				takenTypes[f.Type().Name()] = f.Type()
+			}
 
 			// Recurse into the child type.
 			if len(authorizedUIDs) > 0 {
-				if err := collect(f.Type(), authorizedUIDs, nextDepth); err != nil {
+				if err := collect(f.Type(), authorizedUIDs, nextDepth, held && cfg.Soft); err != nil {
 					return err
 				}
 			}
@@ -183,10 +255,148 @@ func CascadeDeleteCollector(
 		return nil
 	}
 
-	if err := collect(mutatedType, rootUIDs, -1); err != nil {
+	if err := collect(mutatedType, rootUIDs, -1, true); err != nil {
 		return nil, err
 	}
 
+	names := make([]string, 0, len(taken))
+	for name := range taken {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		untie, err := removeReferencesInto(ctx, executor, takenTypes[name], taken[name], visited)
+		if err != nil {
+			return nil, err
+		}
+		deletes = append(deletes, untie...)
+	}
+
+	return deletes, nil
+}
+
+// startTsExecutor runs every read it is given inside the transaction that started at ts.
+type startTsExecutor struct {
+	DgraphExecutor
+	ts uint64
+}
+
+// atStartTs returns an executor whose reads are made at ts, as part of the transaction
+// that started there, whatever the request says: a read marked read-only would be given
+// a time of its own.
+func atStartTs(executor DgraphExecutor, ts uint64) DgraphExecutor {
+	return &startTsExecutor{DgraphExecutor: executor, ts: ts}
+}
+
+func (e *startTsExecutor) Execute(ctx context.Context, req *dgoapi.Request, field schema.Field) (
+	*dgoapi.Response, error) {
+	if req != nil && len(req.Mutations) == 0 && req.StartTs == 0 {
+		req = &dgoapi.Request{Query: req.Query, Vars: req.Vars, RespFormat: req.RespFormat, StartTs: e.ts}
+	}
+	return e.DgraphExecutor.Execute(ctx, req, field)
+}
+
+// softFlagAlias is the name an owned record's flag is read under in the pre-query.
+const softFlagAlias = "softDeleteFlag"
+
+// referenceBatch is how many records one query is asked for the references into.
+const referenceBatch = 1000
+
+// removeReferencesInto returns the deletes that untie records reached over an edge to
+// typ, removed by a cascade, from what points at them: for each field of typ with an inverse, the inverse
+// edge on the record at the other end. It is what removeNodeReference does for the
+// records a delete names, done for records found by UID. A record at the other end that
+// is itself being removed (removed) is left alone.
+func removeReferencesInto(
+	ctx context.Context,
+	executor DgraphExecutor,
+	typ schema.Type,
+	uids []string,
+	removed map[string]bool,
+) ([]interface{}, error) {
+	type reference struct {
+		alias, inversePred string
+		list               bool
+	}
+	var refs []reference
+	var selects []string
+	// An edge to an interface reaches records of the types that implement it, each with
+	// fields of its own: the fields of all of them are asked for, each predicate once. A
+	// record has no value for a predicate of another type.
+	asked := map[string]bool{}
+	for _, t := range append([]schema.Type{typ}, typ.ImplementingTypes()...) {
+		for _, fld := range t.Fields() {
+			inv := fld.Inverse()
+			if inv == nil {
+				if inv = fld.ForwardEdge(); inv == nil {
+					continue
+				}
+			}
+			pred := inv.Type().DgraphPredicate(fld.Name())
+			inversePred := fld.Type().DgraphPredicate(inv.Name())
+			if pred == "" || inversePred == "" || asked[pred+">"+inversePred] {
+				continue
+			}
+			asked[pred+">"+inversePred] = true
+			ref := reference{
+				alias:       fmt.Sprintf("r%d", len(refs)),
+				inversePred: inversePred,
+				list:        inv.Type().ListType() != nil,
+			}
+			refs = append(refs, ref)
+			selects = append(selects, fmt.Sprintf("%s: %s { uid }", ref.alias, pred))
+		}
+	}
+	if len(refs) == 0 || len(uids) == 0 {
+		return nil, nil
+	}
+
+	var deletes []interface{}
+	for start := 0; start < len(uids); start += referenceBatch {
+		end := start + referenceBatch
+		if end > len(uids) {
+			end = len(uids)
+		}
+		query := fmt.Sprintf("{ q(func: uid(%s)) { uid %s } }",
+			strings.Join(uids[start:end], ", "), strings.Join(selects, " "))
+		resp, err := executor.Execute(ctx, &dgoapi.Request{Query: query, ReadOnly: true}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("cascadeDelete reference query failed: %w", err)
+		}
+		var raw struct {
+			Q []map[string]interface{} `json:"q"`
+		}
+		if err := json.Unmarshal(resp.GetJson(), &raw); err != nil {
+			return nil, fmt.Errorf("cascadeDelete reference query unmarshal: %w", err)
+		}
+		for _, node := range raw.Q {
+			uid, _ := node["uid"].(string)
+			if uid == "" {
+				continue
+			}
+			for _, ref := range refs {
+				var others []interface{}
+				switch v := node[ref.alias].(type) {
+				case []interface{}:
+					others = v
+				case map[string]interface{}:
+					others = []interface{}{v}
+				}
+				for _, o := range others {
+					other, _ := o.(map[string]interface{})
+					otherUID, _ := other["uid"].(string)
+					if otherUID == "" || removed[otherUID] {
+						continue
+					}
+					var held interface{} = map[string]interface{}{"uid": uid}
+					if ref.list {
+						held = []interface{}{held}
+					}
+					deletes = append(deletes, map[string]interface{}{"uid": otherUID, ref.inversePred: held})
+				}
+			}
+		}
+	}
 	return deletes, nil
 }
 
@@ -214,6 +424,10 @@ func ruleCanRefuse(rule *schema.RuleNode, claims map[string]interface{}) bool {
 //   - "skip"    → return all UIDs unchanged (no auth check)
 //   - "enforce" → check auth; return error if any UID fails
 //   - "filter"  → return only UIDs the caller is authorized to delete
+//
+// selector picks the rule the records are held to: the type's delete rule for a cascade
+// of a delete, its update rule for the records flagged with a soft-deleted owner. verb
+// names that operation in a refusal.
 func applyAuthMode(
 	ctx context.Context,
 	executor DgraphExecutor,
@@ -221,6 +435,8 @@ func applyAuthMode(
 	typ schema.Type,
 	candidateUIDs []string,
 	authMode string,
+	selector func(schema.Type) *schema.RuleNode,
+	verb string,
 ) ([]string, error) {
 	if authMode == "skip" || authMode == "" {
 		return candidateUIDs, nil
@@ -229,10 +445,14 @@ func applyAuthMode(
 	authRw := &authRewriter{
 		authVariables: auth.AuthVariables,
 		varGen:        NewVariableGenerator(),
-		selector:      deleteAuthSelector,
+		selector:      selector,
 		parentVarName: typ.Name() + "Root",
 		hasAuthRules:  true,
 		forceForward:  true,
+		// What the caller holds in the partition, as a mutation of typ by the caller is
+		// given it (mutation_rewriter.go). Without it the rule is read as for a caller who
+		// holds nothing, and a record the caller may write itself is refused here.
+		grants: mutationGrants(ctx, auth.AuthVariables, typ, selector, true),
 	}
 
 	// Static RBAC evaluation — no Dgraph query needed.
@@ -247,7 +467,7 @@ func applyAuthMode(
 	}
 	if rbac == schema.Negative {
 		if authMode == "enforce" {
-			return nil, fmt.Errorf("not authorized to delete %s nodes", typ.Name())
+			return nil, fmt.Errorf("not authorized to %s %s nodes", verb, typ.Name())
 		}
 		return nil, nil // "filter" mode: skip all
 	}
@@ -260,8 +480,8 @@ func applyAuthMode(
 
 	if authMode == "enforce" && len(authorizedUIDs) < len(candidateUIDs) {
 		return nil, fmt.Errorf(
-			"not authorized to cascade-delete all %s nodes: %d of %d passed auth rules",
-			typ.Name(), len(authorizedUIDs), len(candidateUIDs))
+			"not authorized to %s all %s nodes: %d of %d passed auth rules",
+			verb, typ.Name(), len(authorizedUIDs), len(candidateUIDs))
 	}
 
 	return authorizedUIDs, nil
@@ -418,69 +638,100 @@ func BuildCascadePreQuery(queryBlocks []*dql.GraphQuery, rootVar, rootTypeName s
 	return append(queryBlocks, cascadeBlock)
 }
 
-// isOrphanNode returns true if no other node (besides the one being
-// deleted, identified by parentUID) references childUID via the given predicate.
+// orphanBatch is how many records one query is asked about.
+const orphanBatch = 1000
+
+// orphansAmong returns, in their order, the children that nothing which stays still holds
+// through f: every record that holds one is itself being removed.
 //
-// predicate is the DQL predicate name (e.g. "Group.hasCandidate").
-// parentTypeName is the type name of the deleting node (e.g. "Group").
-// parentUID is the UID of the node currently being deleted; it is excluded
-// from the incoming-reference count so we don't count the edge we're about
-// to remove.
-// scope="type" (default): only count references from nodes of parentTypeName.
-// scope="all": count references from any node type.
-func isOrphanNode(
+// Where f has an inverse the answer is read from the children: one query a batch gives
+// each child's holders, and a child is an orphan when all of them are in removed. That
+// is every record the delete has taken so far, so a record held by two of the records
+// being deleted goes with them, and is not left held by neither.
+//
+// Where f has no inverse the holders can only be found from their side: one query a
+// batch walks the records of declaringType (scope "type", the default) or every record
+// that has the predicate (scope "all"), leaves out the parents being walked, and keeps
+// the children any other still holds.
+func orphansAmong(
 	ctx context.Context,
 	executor DgraphExecutor,
-	childUID string,
-	predicate string,
-	parentTypeName string,
-	parentUID string,
+	f schema.FieldDefinition,
+	declaringType string,
+	children, parents []string,
+	removed map[string]bool,
 	scope string,
-) (bool, error) {
-	// Build a DQL query that counts how many OTHER nodes (not the one being
-	// deleted) still reference childUID via the given predicate.
-	//
-	// uid_in(predicate, childUID) in a @filter selects nodes where the predicate
-	// has childUID as one of its values — i.e. nodes that point to childUID.
-	var query string
-	if scope == "all" {
-		// Any node type, excluding the node being deleted.
-		query = fmt.Sprintf(
-			`{ ref(func: has(%s)) @filter(uid_in(%s, %s) AND NOT uid(%s)) { cnt: count(uid) } }`,
-			predicate, predicate, childUID, parentUID)
-	} else {
-		// Only nodes of the parent type, excluding the node being deleted.
-		query = fmt.Sprintf(
-			`{ ref(func: type(%s)) @filter(uid_in(%s, %s) AND NOT uid(%s)) { cnt: count(uid) } }`,
-			parentTypeName, predicate, childUID, parentUID)
+) ([]string, error) {
+	pred := f.DgraphPredicate()
+	inversePred := ""
+	if inv := f.Inverse(); inv != nil {
+		inversePred = f.Type().DgraphPredicate(inv.Name())
 	}
 
-	resp, err := executor.Execute(ctx, &dgoapi.Request{Query: query, ReadOnly: true}, nil)
-	if err != nil {
-		return false, fmt.Errorf("orphan check query failed: %w", err)
+	held := map[string]bool{}
+	for start := 0; start < len(children); start += orphanBatch {
+		end := start + orphanBatch
+		if end > len(children) {
+			end = len(children)
+		}
+		batch := strings.Join(children[start:end], ", ")
+
+		var query string
+		switch {
+		case inversePred != "":
+			query = fmt.Sprintf("{ q(func: uid(%s)) { uid holder: %s { uid } } }", batch, inversePred)
+		case scope == "all":
+			query = fmt.Sprintf(
+				"{ var(func: has(%s)) @filter(NOT uid(%s)) { held as %s @filter(uid(%s)) } q(func: uid(held)) { uid } }",
+				pred, strings.Join(parents, ", "), pred, batch)
+		default:
+			query = fmt.Sprintf(
+				"{ var(func: type(%s)) @filter(NOT uid(%s)) { held as %s @filter(uid(%s)) } q(func: uid(held)) { uid } }",
+				declaringType, strings.Join(parents, ", "), pred, batch)
+		}
+
+		resp, err := executor.Execute(ctx, &dgoapi.Request{Query: query, ReadOnly: true}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("orphan check query failed: %w", err)
+		}
+		var raw struct {
+			Q []map[string]interface{} `json:"q"`
+		}
+		if err := json.Unmarshal(resp.GetJson(), &raw); err != nil {
+			return nil, fmt.Errorf("orphan check query unmarshal: %w", err)
+		}
+
+		for _, node := range raw.Q {
+			uid, _ := node["uid"].(string)
+			if uid == "" {
+				continue
+			}
+			if inversePred == "" {
+				held[uid] = true
+				continue
+			}
+			var holders []interface{}
+			switch v := node["holder"].(type) {
+			case []interface{}:
+				holders = v
+			case map[string]interface{}:
+				holders = []interface{}{v}
+			}
+			for _, h := range holders {
+				holder, _ := h.(map[string]interface{})
+				if holderUID, _ := holder["uid"].(string); holderUID != "" && !removed[holderUID] {
+					held[uid] = true
+					break
+				}
+			}
+		}
 	}
 
-	var raw map[string]interface{}
-	if err := json.Unmarshal(resp.GetJson(), &raw); err != nil {
-		return false, err
-	}
-
-	refArr, _ := raw["ref"].([]interface{})
-	for _, item := range refArr {
-		m, ok := item.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		var cnt float64
-		switch v := m["cnt"].(type) {
-		case float64:
-			cnt = v
-		case string:
-			cnt, _ = strconv.ParseFloat(v, 64)
-		}
-		if cnt > 0 {
-			return false, nil // still referenced — not an orphan
+	orphans := make([]string, 0, len(children))
+	for _, uid := range children {
+		if !held[uid] {
+			orphans = append(orphans, uid)
 		}
 	}
-	return true, nil
+	return orphans, nil
 }

@@ -165,7 +165,9 @@ def main():
     # SPIKE_DEBUG=1: the alpha answers ?debug=true with the DQL a request compiled to
     # SPIKE_SHARE_COUNT=1: a list and the count of the same records are answered by one query
     args, identity = P.ALPHA_ARGS + ["--graphql", P.LAMBDA + ("; debug=true" if os.environ.get("SPIKE_DEBUG") else "")
-                                     + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")], None
+                                     + ("; share-count=true" if os.environ.get("SPIKE_SHARE_COUNT") else "")
+                                     # the most records one mutation may take (0, the default, is no limit)
+                                     + ("; max-records=%d" % int(os.environ["SPIKE_MAX_RECORDS"]) if os.environ.get("SPIKE_MAX_RECORDS") else "")], None
     if CLOSED:
         secret, _ = kept("acl-secret", lambda: secrets.token_hex(16))
         identity = (SERVICE, kept("acl-%s" % SERVICE, lambda: secrets.token_hex(12))[1])

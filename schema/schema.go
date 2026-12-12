@@ -730,6 +730,14 @@ func initialTypesInternal(namespace uint64, all bool) []*pb.TypeUpdate {
 						Predicate: "dgraph.namespace.template",
 						ValueType: pb.Posting_INT,
 					},
+					{
+						Predicate: "dgraph.namespace.closed",
+						ValueType: pb.Posting_DATETIME,
+					},
+					{
+						Predicate: "dgraph.namespace.removal",
+						ValueType: pb.Posting_DATETIME,
+					},
 				},
 			})
 	}
@@ -863,6 +871,16 @@ func initialSchemaInternal(namespace uint64, all bool) []*pb.SchemaUpdate {
 			{
 				Predicate: "dgraph.namespace.template",
 				ValueType: pb.Posting_INT,
+			},
+			// when the tenant's record went to the Trash, and when its removal was asked
+			// for: what a job reads to find the partitions it has work in
+			{
+				Predicate: "dgraph.namespace.closed",
+				ValueType: pb.Posting_DATETIME,
+			},
+			{
+				Predicate: "dgraph.namespace.removal",
+				ValueType: pb.Posting_DATETIME,
 			},
 		}...)
 	}

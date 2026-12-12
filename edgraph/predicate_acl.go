@@ -55,7 +55,7 @@ func (predicateACL) AuthorizeCapability(ctx context.Context, c Capability) error
 		// monitoring-visible change with a blast radius of its own. Separate
 		// decision, separate change.
 		return authorizeGuardians(ctx)
-	case CapCreateTenant:
+	case CapCreateTenant, CapRemoveTenant:
 		// A cluster admin, or one of the deployment's services (x.SetServiceGroup).
 		// The cluster admin's error is the one returned: it names the routes there are.
 		err := authorizeClusterAdmin(ctx)

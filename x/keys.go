@@ -861,6 +861,10 @@ var otherReservedPredicate = map[string]struct{}{
 	// the namespace whose schema and tablets a namespace uses: itself, or the
 	// template a partition inherits from
 	"dgraph.namespace.template": {},
+	// when a partition's tenant record went to the Trash, and when its removal was
+	// asked for
+	"dgraph.namespace.closed":  {},
+	"dgraph.namespace.removal": {},
 }
 
 // internalPredicateMap stores a set of Dgraph's internal predicate. An internal

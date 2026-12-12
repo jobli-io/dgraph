@@ -130,6 +130,36 @@ func resolveCreateTenantAuth(ctx context.Context, f schema.Field) *Resolved {
 	return nil
 }
 
+func resolveRemoveTenantAuth(ctx context.Context, f schema.Field) *Resolved {
+	if err := edgraph.AuthorizeCapability(ctx, edgraph.CapRemoveTenant); err != nil {
+		return EmptyResult(f, err)
+	}
+	return nil
+}
+
+// RemoveTenantAuthMW4Mutation blocks the resolution of resolverFunc unless the caller
+// may drop a namespace whose removal has been asked for. Whether this namespace is one
+// is the resolver's to check.
+func RemoveTenantAuthMW4Mutation(resolver MutationResolver) MutationResolver {
+	return MutationResolverFunc(func(ctx context.Context, mutation schema.Mutation) (*Resolved, bool) {
+		if resolved := resolveRemoveTenantAuth(ctx, mutation); resolved != nil {
+			return resolved, false
+		}
+		return resolver.Resolve(ctx, mutation)
+	})
+}
+
+// RemoveTenantAuthMW4Query blocks the resolution of resolverFunc unless the caller may
+// list the namespaces in the Trash and those to be removed.
+func RemoveTenantAuthMW4Query(resolver QueryResolver) QueryResolver {
+	return QueryResolverFunc(func(ctx context.Context, query schema.Query) *Resolved {
+		if resolved := resolveRemoveTenantAuth(ctx, query); resolved != nil {
+			return resolved
+		}
+		return resolver.Resolve(ctx, query)
+	})
+}
+
 // CreateTenantAuthMW4Mutation blocks the resolution of resolverFunc unless the caller
 // may make a namespace.
 func CreateTenantAuthMW4Mutation(resolver MutationResolver) MutationResolver {
