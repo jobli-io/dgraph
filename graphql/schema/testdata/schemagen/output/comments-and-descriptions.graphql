@@ -10,6 +10,7 @@ interface I {
 
 """Desc"""
 type T implements I {
+	"""Desc"""
 	s: String!
 	id: ID!
 	"""Desc"""
@@ -254,6 +255,7 @@ directive @transform(expr: String, evaluationOrder: Int, add: DgraphTransform, u
 directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int, authMode: String, soft: Boolean, refuseIf: String, refuseReason: String) on FIELD_DEFINITION
 directive @softDelete(flag: String, at: String, unit: String, picked: String, required: Boolean, limit: Int, pending: String, includeClaim: String) on OBJECT | INTERFACE
 directive @restrictDelete on FIELD_DEFINITION
+directive @length(max: Int!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCHEMA
 input AuthVariable { key: String! value: [String!]! }
 directive @authVariables(vars: [AuthVariable!]!) on OBJECT | INTERFACE
 enum CascadeAuthVariableContext { self parent adaptive }
@@ -505,6 +507,7 @@ input A_UnionRef {
 }
 
 input AddTInput {
+	"""Desc"""
 	s: String!
 	"""Desc"""
 	i: Int
@@ -567,6 +570,7 @@ input TOrder {
 }
 
 input TPatch {
+	"""Desc"""
 	s: String
 	"""Desc"""
 	i: Int
@@ -574,6 +578,7 @@ input TPatch {
 
 input TRef {
 	id: ID
+	"""Desc"""
 	s: String
 	"""Desc"""
 	i: Int

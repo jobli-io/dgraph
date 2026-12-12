@@ -233,6 +233,7 @@ directive @transform(expr: String, add: DgraphTransform, update: DgraphTransform
 directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int, soft: Boolean, refuseIf: String, refuseReason: String) on FIELD_DEFINITION
 directive @softDelete(flag: String, at: String, unit: String, picked: String, required: Boolean, limit: Int, pending: String, includeClaim: String) on OBJECT | INTERFACE
 directive @restrictDelete on FIELD_DEFINITION
+directive @length(max: Int!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCHEMA
 directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate], trash: [DgraphValidate], restore: [DgraphValidate]) on FIELD_DEFINITION
 directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate], trash: [DgraphPostValidate], restore: [DgraphPostValidate]) on OBJECT | INTERFACE
 directive @referenceScope(claim: String!, path: String!) on OBJECT | INTERFACE

@@ -341,6 +341,7 @@ directive @transform(expr: String, evaluationOrder: Int, add: DgraphTransform, u
 directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int, authMode: String, soft: Boolean, refuseIf: String, refuseReason: String) on FIELD_DEFINITION
 directive @softDelete(flag: String, at: String, unit: String, picked: String, required: Boolean, limit: Int, pending: String, includeClaim: String) on OBJECT | INTERFACE
 directive @restrictDelete on FIELD_DEFINITION
+directive @length(max: Int!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCHEMA
 input AuthVariable { key: String! value: [String!]! }
 directive @authVariables(vars: [AuthVariable!]!) on OBJECT | INTERFACE
 enum CascadeAuthVariableContext { self parent adaptive }
@@ -416,6 +417,7 @@ directive @transform(expr: String, add: DgraphTransform, update: DgraphTransform
 directive @cascadeDelete(onlyIfOrphan: Boolean, onlyIfOrphanScope: String, filter: String, depth: Int, soft: Boolean, refuseIf: String, refuseReason: String) on FIELD_DEFINITION
 directive @softDelete(flag: String, at: String, unit: String, picked: String, required: Boolean, limit: Int, pending: String, includeClaim: String) on OBJECT | INTERFACE
 directive @restrictDelete on FIELD_DEFINITION
+directive @length(max: Int!) on FIELD_DEFINITION | OBJECT | INTERFACE | SCHEMA
 directive @validate(rule: String, expr: String, reason: String, rules: [DgraphValidate], add: [DgraphValidate], update: [DgraphValidate], trash: [DgraphValidate], restore: [DgraphValidate]) on FIELD_DEFINITION
 directive @postValidate(expr: String, reason: String, rules: [DgraphPostValidate], add: [DgraphPostValidate], update: [DgraphPostValidate], trash: [DgraphPostValidate], restore: [DgraphPostValidate]) on OBJECT | INTERFACE
 directive @referenceScope(claim: String!, path: String!) on OBJECT | INTERFACE
@@ -737,6 +739,7 @@ var directiveValidators = map[string]directiveValidator{
 	cascadeDeleteDirective:     cascadeDeleteDirectiveValidation,
 	restrictDeleteDirective:    restrictDeleteDirectiveValidation,
 	softDeleteDirective:        ValidatorNoOp, // type-level; checked across the schema in softDeleteDirectiveValidation
+	lengthDirective:            ValidatorNoOp, // settled and checked when the schema is loaded, in applyLengthLimits
 	cascadeAuthDirective:       cascadeAuthDirectiveValidation,
 	authVariablesDirective:     ValidatorNoOp,
 	cascadeAuthPolicyDirective: ValidatorNoOp,
@@ -774,6 +777,7 @@ var directiveLocationMap = map[string]map[ast.DefinitionKind]bool{
 	tenantDirective:              {ast.Object: true},
 	grantsDirective:              {ast.Object: true, ast.Interface: true},
 	softDeleteDirective:          {ast.Object: true, ast.Interface: true},
+	lengthDirective:              {ast.Object: true, ast.Interface: true},
 	accessDirective:              {ast.Object: true, ast.Interface: true},
 	scopeDirective:               {ast.Object: true, ast.Interface: true},
 	cascadeAuthPolicyDirective:   {ast.Object: true, ast.Interface: true},
@@ -877,6 +881,7 @@ func copyAstFieldDef(src *ast.FieldDefinition) *ast.FieldDefinition {
 
 	// We add arguments for filters and order statements later.
 	dst := &ast.FieldDefinition{
+		Description:  src.Description,
 		Name:         src.Name,
 		DefaultValue: src.DefaultValue,
 		Type:         src.Type,
@@ -935,8 +940,13 @@ func expandSchema(doc *ast.SchemaDocument) *gqlerror.Error {
 						if fieldSeen[field.Name] == "" {
 							targetField := defn.Fields.ForName(field.Name)
 							typeDirectives := targetField.Directives
+							typeDescription := targetField.Description
 							// Overwrite the existing field definition in type with the field definition of interface
 							*targetField = *copyAstFieldDef(field)
+							// what the type says of the field is nearer than what the interface says
+							if typeDescription != "" {
+								targetField.Description = typeDescription
+							}
 							if len(typeDirectives) > 0 {
 								merged := make(ast.DirectiveList, len(typeDirectives))
 								copy(merged, typeDirectives)

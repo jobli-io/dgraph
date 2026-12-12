@@ -18,7 +18,8 @@ def post(path, body, ns=None, ctype="application/dql"):
 def login(ns=0):
     _tok[0] = None
     r = post("/admin", json.dumps({"query": 'mutation { login(userId: "groot", password: "password", namespace: %d) { response { accessJWT } } }' % ns}), ctype="application/json")
-    _tok[0] = r["data"]["login"]["response"]["accessJWT"]
+    # an open playground (SPIKE_OPEN=1) has no ACL: the partition header is enough
+    _tok[0] = ((r.get("data") or {}).get("login") or {}).get("response", {}).get("accessJWT")
 def partition(prefix="dc98a028"):
     """Logs in to the workspace's own partition: a root login reads the root copies whatever header is sent."""
     login(0); ns = ns_of(prefix); login(ns); return ns

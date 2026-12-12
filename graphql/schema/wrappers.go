@@ -25,6 +25,7 @@ import (
 	"sync"
 	texttemplate "text/template"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dgraph-io/dgraph/v25/graphql/authorization"
 	"github.com/dgraph-io/dgraph/v25/x"
@@ -443,6 +444,9 @@ type FieldDefinition interface {
 	// ("add" or "update").
 	HasDefault(action string) bool
 	ValidateValue(action string, parentTypeName string, parent map[string]interface{}, auth AuthCtx, oldValue map[string]interface{}, removeValue map[string]interface{}) []error
+	// MaxLength is the most characters the field's value (or each item of a list) may hold,
+	// settled from @length when the schema is loaded; 0 when it has no limit.
+	MaxLength() int
 	TransformValue(action string, parentTypeName string, parent map[string]interface{}, auth AuthCtx, oldValue map[string]interface{}, removeValue map[string]interface{}) (interface{}, error)
 	CascadeDeleteConfig() *CascadeDeleteFieldConfig
 	GenerateEmbedding(textToEmbed string) ([]float32, error)
@@ -4611,6 +4615,7 @@ type ExprFuncs struct {
 	MapDiff           func(map[string]interface{}, map[string]interface{}) (map[string]interface{}, error) `expr:"mapDiff"`
 	MapWithoutKeys    func(map[string]interface{}, []interface{}) map[string]interface{}                   `expr:"mapWithoutKeys"`
 	MapInsert         func(map[string]any, map[string]any) map[string]any                                  `expr:"mapInsert"`
+	TruncateStrings   func(interface{}, int) interface{}                                                   `expr:"truncateStrings"`
 	Log               func(string, ...interface{}) interface{}                                             `expr:"log"`
 	Error             func(interface{}) (interface{}, error)                                               `expr:"error"`
 }
@@ -4692,9 +4697,10 @@ func NewExprFuncs(auth AuthCtx) ExprFuncs {
 		CallLambda: func(lambdaName string, payload map[string]interface{}) (interface{}, error) {
 			return callLambda(x.RootNamespace, lambdaName, payload, auth.AccessJWT, auth.AuthHeaderKey, auth.AuthHeaderValue, auth.TxnCollector)
 		},
-		MapDiff:        diffMapInterface,
-		MapWithoutKeys: mapWithoutKeys,
-		MapInsert:      mapInsert[string, any],
+		MapDiff:         diffMapInterface,
+		MapWithoutKeys:  mapWithoutKeys,
+		TruncateStrings: truncateStrings,
+		MapInsert:       mapInsert[string, any],
 		Log: func(format string, args ...interface{}) interface{} {
 			glog.V(2).Infof("[expr log] "+format, args...)
 			return nil
@@ -4942,6 +4948,43 @@ func mapInsert[K comparable, V any](m map[K]V, seq map[K]V) map[K]V {
 	cloned := maps.Clone(m)
 	maps.Insert(cloned, maps.All(seq))
 	return cloned
+}
+
+// truncateStrings returns a copy of value (a string, or maps and lists holding strings) in which
+// every string longer than max characters is cut to its first max characters followed by "…".
+// Characters are Unicode code points, so a character is never split. A history copy of a write
+// uses it so that one long value is not stored twice in full.
+func truncateStrings(value interface{}, max int) interface{} {
+	if max < 1 {
+		return value
+	}
+	switch v := value.(type) {
+	case string:
+		if len(v) <= max || utf8.RuneCountInString(v) <= max {
+			return v
+		}
+		n := 0
+		for i := range v {
+			if n == max {
+				return v[:i] + "…"
+			}
+			n++
+		}
+		return v
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, item := range v {
+			out[k] = truncateStrings(item, max)
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			out[i] = truncateStrings(item, max)
+		}
+		return out
+	}
+	return value
 }
 
 // mapWithoutKeys returns a new map with the specified keys removed.

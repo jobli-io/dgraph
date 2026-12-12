@@ -3166,6 +3166,22 @@ func rewriteObject(
 			retErrors = append(retErrors, errors.Errorf("Type %s; %s", typ.Name(), msg))
 		}
 	}
+	// @length: what is written may be no longer than the field's limit, whoever sends it
+	// (values @default and @transform filled in included). Removing a value is not writing one.
+	if mutationType != UpdateWithRemove {
+		names := make([]string, 0, len(obj))
+		for name := range obj {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if fd := typ.Field(name); fd != nil {
+				if why := schema.TooLong(name, fd.MaxLength(), obj[name]); why != "" {
+					refuse(errors.New(why))
+				}
+			}
+		}
+	}
 	for _, p := range passes {
 		for _, before := range p.befores {
 			for _, err := range typ.ValidateObject(p.action, obj, authCtx, before, objDel) {

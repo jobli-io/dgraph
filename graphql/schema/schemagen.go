@@ -393,6 +393,10 @@ func NewHandler(input string, apolloServiceQuery bool) (Handler, error) {
 		return nil, gqlerror.List{gqlErr}
 	}
 
+	if gqlErr = applyLengthLimits(doc); gqlErr != nil {
+		return nil, gqlerror.List{gqlErr}
+	}
+
 	sch, gqlErr := validator.ValidateSchemaDocument(doc)
 	if gqlErr != nil {
 		return nil, gqlerror.List{gqlErr}
