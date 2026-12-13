@@ -7,6 +7,7 @@ reads them once the schema no longer has the fields. Run it after the schema wit
 deployed (graph), so nothing writes them again.
 
   python3 migrate_dev/photo_base64_drop.py links     # give a photo with a file and no link its link
+  python3 migrate_dev/photo_base64_drop.py attachment-links  # the same for attachments
   python3 migrate_dev/photo_base64_drop.py report    # how many values, per namespace
   python3 migrate_dev/photo_base64_drop.py apply     # delete them, in batches
   python3 migrate_dev/photo_base64_drop.py verify    # none left
@@ -77,10 +78,45 @@ def write_links(a):
     return written
 
 
+def write_attachment_links(a):
+    """As Attachment.link's @default builds it: /storage/files/{workspace}/{sId}, the workspace
+    being the attachment's own (the caller's, when the engine writes it)."""
+    rows = (a.q("{ p(func: has(<Attachment.fileName>)) @filter(NOT has(<Attachment.link>) AND has(<Identifiable.sId>)) "
+                "{ uid s: <Identifiable.sId> w: <WorkspaceMember.inWorkspace> { n: <Workspace.name> } } }").get("p") or [])
+    todo = []
+    for r in rows:
+        w = r.get("w")
+        w = (w[0] if isinstance(w, list) and w else w) or {}
+        ws, sid = (w.get("n") or "").strip(), (r.get("s") or "").strip()
+        if ws and sid and "/" not in ws and "/" not in sid:
+            todo.append((r["uid"], "/storage/files/%s/%s" % (ws, sid)))
+    for i in range(0, len(todo), BATCH):
+        rdf = "\n".join("  <%s> <Attachment.link> %s ." % (u, rdf_string(l)) for u, l in todo[i:i + BATCH])
+        a.fresh()
+        r = a.c.post("/mutate?commitNow=true", "{ set {\n%s\n} }" % rdf, a.at(), "application/rdf")
+        if r.get("errors"):
+            raise SystemExit("a write failed (namespace %s): %s" % (a.ns, str(r["errors"])[:300]))
+    left = (a.q("{ p(func: has(<Attachment.fileName>)) @filter(NOT has(<Attachment.link>) AND has(<Identifiable.sId>)) { count(uid) } }")
+            .get("p") or [{}])[0].get("count", 0)
+    return len(rows) - left, left
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "report"
-    if mode not in ("links", "report", "apply", "verify"):
-        raise SystemExit("usage: photo_base64_drop.py links|report|apply|verify")
+    if mode not in ("links", "attachment-links", "report", "apply", "verify"):
+        raise SystemExit("usage: photo_base64_drop.py links|attachment-links|report|apply|verify")
+    if mode == "attachment-links":
+        a = Alpha()
+        spaces = [("root", 0)] + [(name, ns) for name, ns in a.partitions() if ns != 0]
+        total = left = 0
+        for name, ns in spaces:
+            a.login(ns)
+            n, rest = write_attachment_links(a)
+            total, left = total + n, left + rest
+            if n or rest:
+                print("namespace %d: %d attachments given their link, %d without one (no workspace)" % (ns, n, rest), flush=True)
+        print("namespaces: %d; attachments given their link: %d; left without: %d" % (len(spaces), total, left))
+        return
     if mode == "links":
         a = Alpha()
         spaces = [("root", 0)] + [(name, ns) for name, ns in a.partitions() if ns != 0]
