@@ -1,0 +1,25 @@
+# Drops the partitions of smoke-test workspaces named in _NAMES (space separated; only
+# smoke-* names are taken), as groot, from inside the alpha's network (drop_smoke_partitions.py).
+# From dgraph/contrib/partition-spike:
+#   gcloud builds submit . --config=migrate_dev/cloudbuild-drop-smoke-partitions.yaml \
+#     --project=joblideploy --region=australia-southeast1 --substitutions=_NAMES="smoke-a smoke-b"
+substitutions:
+  _PROJECT: joblidev
+  _ZONE: australia-southeast1-a
+  _CLUSTER: dev-jbox
+  _NAMES: ""
+options:
+  pool:
+    name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
+  substitutionOption: ALLOW_LOOSE
+timeout: 900s
+steps:
+  - id: drop-smoke-partitions
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    env:
+      - _PROJECT=$_PROJECT
+      - _ZONE=$_ZONE
+      - _CLUSTER=$_CLUSTER
+      - _NAMES=$_NAMES
+    args: ["-c", "bash migrate_dev/run_drop_smoke_partitions.sh"]
