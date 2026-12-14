@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/dgraph-io/dgraph/v25/dql"
+	"github.com/dgraph-io/dgraph/v25/graphql/dgraph"
 	"github.com/dgraph-io/dgraph/v25/graphql/schema"
 	"github.com/dgraph-io/dgraph/v25/graphql/test"
 	"github.com/stretchr/testify/assert"
@@ -104,12 +105,14 @@ func TestBuildCascadePreQuery_CollectsAllVars(t *testing.T) {
 	assert.Contains(t, varNames, "CreateRecord_1")
 	assert.Contains(t, varNames, "Tag_2")
 
-	// Consumer must have a type filter for the root type
+	// Consumer keeps the root type's records that are in the root var
 	require.NotNil(t, consumer.Filter)
-	require.NotNil(t, consumer.Filter.Func)
-	assert.Equal(t, "type", consumer.Filter.Func.Name)
-	require.NotEmpty(t, consumer.Filter.Func.Args)
-	assert.Equal(t, "Note", consumer.Filter.Func.Args[0].Value)
+	assert.Equal(t, "and", consumer.Filter.Op)
+	require.Len(t, consumer.Filter.Child, 2)
+	assert.Equal(t, "type", consumer.Filter.Child[0].Func.Name)
+	assert.Equal(t, "Note", consumer.Filter.Child[0].Func.Args[0].Value)
+	assert.Equal(t, "uid", consumer.Filter.Child[1].Func.Name)
+	assert.Equal(t, "x", consumer.Filter.Child[1].Func.Args[0].Value)
 
 	// Consumer must select uid
 	require.Len(t, consumer.Children, 1)
@@ -407,4 +410,28 @@ func TestCascadeRootsAreTakenAsReadOnlyWhereNoRuleCanRefuse(t *testing.T) {
 	require.True(t, ruleCanRefuse(rule("ByClaim"), member), "a claim rule the caller fails")
 	require.True(t, ruleCanRefuse(rule("ByClaim"), nil), "no claims at all")
 	require.True(t, ruleCanRefuse(rule("ByRecord"), admin), "a rule about the record is only settled by asking")
+}
+
+// A child var of the root's own type (a step's next and previous steps, named so the
+// delete can untie them) is not a root of the cascade: only what is in the root var is.
+// Taken as roots, those steps lost their actions while they stayed (review 14 Dec, item 3).
+func TestBuildCascadePreQuery_SameTypeChildVarIsNotARoot(t *testing.T) {
+	queryBlocks := []*dql.GraphQuery{
+		{
+			Var:  "x",
+			Attr: "deleteAutomationStep",
+			Func: &dql.Function{Name: "type", Args: []dql.Arg{{Value: "AutomationStep"}}},
+			Children: []*dql.GraphQuery{
+				{Attr: "uid"},
+				{Var: "AutomationStep_1", Attr: "AutomationStep.nextSteps"},
+				{Var: "AutomationStep_2", Attr: "AutomationStep.prevSteps"},
+				{Var: "AutomationActions_3", Attr: "AutomationStep.action"},
+			},
+		},
+	}
+	result := BuildCascadePreQuery(queryBlocks, "x", "AutomationStep")
+	require.Len(t, result, 2)
+	q := dgraph.AsString(result[1:])
+	assert.Contains(t, q, "uid(x, AutomationStep_1, AutomationStep_2, AutomationActions_3)", q)
+	assert.Contains(t, q, "@filter((type(AutomationStep) AND uid(x)))", q)
 }

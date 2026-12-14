@@ -590,6 +590,13 @@ func queryAuthorizedUIDs(
 //
 //	cascadeRoots(func: uid(x, NoteRoot, ClientData_6, …)) @filter(type(Note)) { uid }
 //
+// The type filter alone does not tell the root from a child var of the root's own type:
+// the delete names a step's next and previous steps (to untie them) in child vars of type
+// AutomationStep, and those steps were taken as roots of the cascade, losing their
+// actions while they stayed. So the block also keeps only what is in rootVar:
+//
+//	cascadeRoots(func: uid(x, …)) @filter(type(Note) AND uid(x)) { uid }
+//
 // rootVar is the DQL variable name for the delete block (MutationQueryVar = "x").
 // rootTypeName is the GraphQL type being deleted (e.g. "Note").
 func BuildCascadePreQuery(queryBlocks []*dql.GraphQuery, rootVar, rootTypeName string) []*dql.GraphQuery {
@@ -623,15 +630,25 @@ func BuildCascadePreQuery(queryBlocks []*dql.GraphQuery, rootVar, rootTypeName s
 		consumerFunc.Args = append(consumerFunc.Args, dql.Arg{Value: varName, IsDQLVar: true})
 		consumerFunc.NeedsVar = append(consumerFunc.NeedsVar, dql.VarContext{Name: varName, Typ: dql.UidVar})
 	}
-	cascadeBlock := &dql.GraphQuery{
-		Attr: "cascadeRoots",
-		Func: consumerFunc,
-		Filter: &dql.FilterTree{
-			Func: &dql.Function{
-				Name: "type",
-				Args: []dql.Arg{{Value: rootTypeName}},
-			},
+	filter := &dql.FilterTree{
+		Func: &dql.Function{
+			Name: "type",
+			Args: []dql.Arg{{Value: rootTypeName}},
 		},
+	}
+	for _, v := range allVars {
+		if v == rootVar {
+			filter = &dql.FilterTree{Op: "and", Child: []*dql.FilterTree{filter, {
+				Func: &dql.Function{Name: "uid", Args: []dql.Arg{{Value: rootVar, IsDQLVar: true}},
+					NeedsVar: []dql.VarContext{{Name: rootVar, Typ: dql.UidVar}}},
+			}}}
+			break
+		}
+	}
+	cascadeBlock := &dql.GraphQuery{
+		Attr:     "cascadeRoots",
+		Func:     consumerFunc,
+		Filter:   filter,
 		Children: []*dql.GraphQuery{{Attr: "uid"}},
 	}
 
