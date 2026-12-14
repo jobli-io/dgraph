@@ -393,6 +393,9 @@ func (g *callerGrants) tenantRecordHolds(typ schema.Type, rn *schema.RuleNode) b
 		}
 	}
 	a := g.ask(func() (string, bool) { return g.tenantRecordQuestion(typ) })
+	if compareTenantQuestions {
+		g.compareTenantQuestion(typ, a)
+	}
 	g.answers[rn] = a
 	if grantsConf.ttl > 0 && !a.unknown {
 		a.until, a.epoch = now.Add(grantsConf.ttl), g.epoch
@@ -411,6 +414,12 @@ func (g *callerGrants) tenantRecordHolds(typ schema.Type, rn *schema.RuleNode) b
 // the path a query of the type takes (less what this caller's grants already settle,
 // and with the walks its branches share run once), so it costs what one such query did.
 func (g *callerGrants) tenantRecordQuestion(typ schema.Type) (string, bool) {
+	return g.tenantRecordQuestionAs(typ, true)
+}
+
+// tenantRecordQuestionAs is tenantRecordQuestion, with the member scans asked of the
+// tenant record (narrowMemberScans) or, for a comparison, left as scans.
+func (g *callerGrants) tenantRecordQuestionAs(typ schema.Type, narrow bool) (string, bool) {
 	rw := &authRewriter{
 		authVariables:       g.claims,
 		varGen:              NewVariableGenerator(),
@@ -435,6 +444,9 @@ func (g *callerGrants) tenantRecordQuestion(typ schema.Type) (string, bool) {
 	blocks, same := deduplicateAuthVarBlocks(blocks)
 	if len(same) > 0 {
 		applyAuthVarSubst(filter, same)
+	}
+	if narrow {
+		blocks = narrowMemberScans(blocks, filter, root, typ)
 	}
 	of := typ.DgraphName()
 	passing := func(name string) *dql.GraphQuery {
@@ -1047,6 +1059,10 @@ func (g *callerGrants) ask(build func() (string, bool)) answer {
 	}
 	a := v.(answer)
 	a.reads = readsOf(query)
+	if took := time.Since(began); took > slowGrantsRead && !shared {
+		glog.Warningf("partition grants: slow question: namespace %d answered in %s (%d bytes): %.4000s",
+			g.ns, took.Round(time.Millisecond), len(query), query)
+	}
 	glog.V(2).Infof("partition grants: asked namespace %d in %s (%d bytes of question, shared %v): all pass %v, none pass %v, %d pass",
 		g.ns, time.Since(began).Round(time.Millisecond), len(query), shared, a.all, a.none, len(a.uids))
 	g.byText[query] = a

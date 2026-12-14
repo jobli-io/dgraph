@@ -405,6 +405,10 @@ func (g *callerGrants) prepare(need []question) (*prepared, bool) {
 
 // read puts need to the partition in one query and remembers the answers. It
 // reports whether it got them.
+// slowGrantsRead is how long a read of grant questions may take before it is logged with
+// its question.
+const slowGrantsRead = 500 * time.Millisecond
+
 func (g *callerGrants) read(need []question) bool {
 	asked := time.Now()
 	p, kept := g.prepare(need)
@@ -437,6 +441,12 @@ func (g *callerGrants) read(need []question) bool {
 		}
 		a.reads = reads
 		g.remember(s.rule, a, asked)
+	}
+	// A read this slow is worth seeing wherever it happens: the question that made it is
+	// most of what there is to know about why.
+	if took := time.Since(asked) - built; took > slowGrantsRead {
+		glog.Warningf("partition grants: slow read: %d questions in namespace %d answered in %s (%d bytes): %.4000s",
+			len(p.slots), g.ns, took.Round(time.Millisecond), len(p.query), p.query)
 	}
 	glog.V(2).Infof("partition grants: read %d questions together in namespace %d: %d blocks of %d, "+
 		"built in %s, answered in %s (kept %v, %d bytes)", len(p.slots), g.ns, p.blocks, p.compiled,
