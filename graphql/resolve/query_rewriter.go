@@ -35,6 +35,14 @@ type cascadeCacheKey struct {
 type authRewriter struct {
 	authVariables map[string]interface{}
 	isWritingAuth bool
+	// filterSeed, while a query's own filter is built, is where the records it filters come
+	// from and about how many there are: type(<queried type>) or the IDs it names at the
+	// top, and, inside a filter through an edge looked up seeded, the records that edge
+	// reaches from there. A filter through an edge to a type with many more records than
+	// that is asked of the records the parents point at, not of every record of the type
+	// (seedsTo). Nil everywhere else (rule queries keep their lookups as they are), and
+	// where the sizes are not known (no partition grants on the request).
+	filterSeed *seed
 	// forceForward instructs the compiler to dynamically override CascadeWrapReverse
 	// and force the FORWARD strategy (uid_in) for single-resource contexts (e.g. mutations, get).
 	forceForward bool
@@ -346,7 +354,9 @@ func aggregateQuery(query schema.Query, authRw *authRewriter) []*dql.GraphQuery 
 
 	// Add filter
 	filter, _ := query.ArgValue("filter").(map[string]interface{})
+	authRw.filterSeed = authRw.rootSeed(&dql.Function{Name: "type", Args: []dql.Arg{{Value: mainType.DgraphName()}}})
 	_, varQry := addFilter(dgQuery[0], mainType, filter, authRw, query.Alias())
+	authRw.filterSeed = nil
 	dgQuery = append(dgQuery, varQry...)
 
 	dgQuery, _ = authRw.addAuthQueries(mainType, dgQuery, rbac)
@@ -695,7 +705,9 @@ func groupByQuery(query schema.Query, authRw *authRewriter) ([]*dql.GraphQuery, 
 
 	// Add user filter.
 	filter, _ := query.ArgValue("filter").(map[string]interface{})
+	authRw.filterSeed = authRw.rootSeed(&dql.Function{Name: "type", Args: []dql.Arg{{Value: mainType.DgraphName()}}})
 	_, varQry := addFilter(dgQuery[0], mainType, filter, authRw, query.Alias())
+	authRw.filterSeed = nil
 	dgQuery = append(dgQuery, varQry...)
 
 	// Apply auth — after this, dgQuery[0] may have its Func replaced with uid(XRoot)
@@ -1559,7 +1571,10 @@ func rewriteAsQuery(field schema.Field, authRw *authRewriter, queryName string) 
 	oldVarName := authRw.varName
 	authRw.varName = "__ROOT_VAR_PLACEHOLDER__"
 
+	// the records the filter is asked of: the query's own root (its type, or the ids it names)
+	authRw.filterSeed = authRw.rootSeed(dgQuery[0].Func)
 	varQry := addArgumentsToField(dgQuery[0], field, authRw, queryName)
+	authRw.filterSeed = nil
 	dgQuery = append(dgQuery, varQry...)
 
 	selectionAuth := addSelectionSetFrom(dgQuery[0], field, authRw)
@@ -4673,6 +4688,26 @@ func buildFilter(typ schema.Type,
 					}
 				}
 
+				// Seeded: where the parents come from and about how many there are is known (a
+				// query's own filter), and the edge leads to a type with many more records: the
+				// condition is asked of the records the parents' edge reaches, not of every
+				// record of the type. On dev's demo workspace a filter through
+				// Placement.forApplication.forJob asked the rules of all 40k jobs to keep the
+				// few hundred the placements point at (326 -> 69 ms). Not where the lookup is
+				// declared REVERSE, by the schema or the request.
+				seeded, seededEst := false, 0
+				if parent := auth.filterSeed; parent != nil && !crossing && !nestedDenyAll &&
+					(resolvedStrategy == "FORWARD" || (queryStrategy == "" &&
+						(fd.LookupStrategy() == "" || fd.LookupStrategy() == "DYNAMIC"))) {
+					types := make([]string, 0, len(nestedFuncArgs))
+					for _, a := range nestedFuncArgs {
+						types = append(types, a.Value)
+					}
+					if est, ok := auth.seedsTo(parent, types, fd.Type().ListType() != nil); ok {
+						seeded, seededEst, resolvedStrategy = true, est, "FORWARD"
+					}
+				}
+
 				var nestedFunc *dql.Function
 				if nestedDenyAll {
 					nestedFunc = &dql.Function{Name: "uid", UID: []uint64{0}}
@@ -4682,7 +4717,12 @@ func buildFilter(typ schema.Type,
 
 				if resolvedStrategy == "REVERSE" {
 					// --- REVERSE LOOKUP ---
+					// the related records are found from their own side, not from the parents':
+					// a lookup inside is not seeded from them
+					parentSeed := auth.filterSeed
+					auth.filterSeed = nil
 					fil, qs := buildFilter(fd.Type(), nestedFilter, auth, qn)
+					auth.filterSeed = parentSeed
 					varQry = append(varQry, qs...)
 
 					// Parent matches if uid(qn) is non-empty (walked reverse from matching children)
@@ -4776,7 +4816,38 @@ func buildFilter(typ schema.Type,
 					continue
 				} else {
 					// --- FORWARD LOOKUP (uid_in) ---
+					parentSeed := auth.filterSeed
+					var seededTypes *dql.FilterTree
+					if seeded {
+						seedVar := qn + "Seed"
+						varQry = append(varQry, &dql.GraphQuery{
+							Attr:     "var",
+							Func:     parentSeed.fn,
+							Children: []*dql.GraphQuery{{Attr: fd.DgraphPredicate(), Var: seedVar}},
+						})
+						seededTypes = &dql.FilterTree{Op: "or"}
+						for _, a := range nestedFunc.Args {
+							seededTypes.Child = append(seededTypes.Child, &dql.FilterTree{
+								Func: &dql.Function{Name: "type", Args: []dql.Arg{{Value: a.Value}}}})
+						}
+						if len(seededTypes.Child) == 1 {
+							seededTypes = seededTypes.Child[0]
+						}
+						nestedFunc = &dql.Function{Name: "uid", Args: []dql.Arg{{Value: seedVar}}}
+						auth.filterSeed = &seed{fn: nestedFunc, est: seededEst}
+					} else {
+						auth.filterSeed = nil
+					}
 					fil, qs := buildFilter(fd.Type(), nestedFilter, auth, qn)
+					auth.filterSeed = parentSeed
+					if seededTypes != nil {
+						// the type the lookup stood for, now that it starts from the seed
+						if fil == nil {
+							fil = seededTypes
+						} else {
+							fil = &dql.FilterTree{Op: "and", Child: []*dql.FilterTree{seededTypes, fil}}
+						}
+					}
 					varQry = append(varQry, qs...)
 
 					// Filter parent: uid_in(fd.DgraphPredicate(), uid(qn))
