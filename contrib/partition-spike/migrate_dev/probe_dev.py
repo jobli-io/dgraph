@@ -80,8 +80,10 @@ def system_token():
 
 
 def public_page(path):
-    """A page of the web app that has no user: its status, and whether the server gave it
-    the app client's token (it does only where it found the workspace and the app in it)."""
+    """A page of the web app that has no user: its status, whether the server read its list
+    for it (the page's props carry it: the server finds the workspace and the app in it and
+    reads with the app's token) and whether a token reached the browser (it must not, since
+    nextgorillaapp c4ae2007b)."""
     req = urllib.request.Request(APP + path, headers={"Accept": "text/html"})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
@@ -90,7 +92,8 @@ def public_page(path):
         return err.code, False
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
     props = (json.loads(m.group(1)).get("props") or {}).get("pageProps") if m else None
-    return status, bool(props and props.get("access_token"))
+    listed = bool(props and isinstance(props.get("page"), dict) and "jobAds" in props["page"])
+    return status, listed and "access_token" not in html
 
 
 def gql(token, doc, variables=None, ws=None, user=None):
@@ -222,9 +225,10 @@ def main():
         got = [w for w in (d or {}).get("discoverInstalledWorkspaces") or [] if w]
         note("... which the system client is not told", len(got) == 0,
              "%d row(s)%s" % (len(got), "; errors: " + short(e) if e else ""))
-        status, has_token = public_page("/job-ads/list/%s" % one["id"])
-        note("the public job-ads page of that workspace loads its ads", status == 200 and has_token,
-             "HTTP %s, the page %s the app's token" % (status, "has" if has_token else "was not given"))
+        status, listed = public_page("/job-ads/list/%s" % one["id"])
+        note("the public job-ads page of that workspace loads its ads", status == 200 and listed,
+             "HTTP %s, %s" % (status, "its list read by the server, no token in the page" if listed
+                              else "no list read, or a token in the page"))
 
     req = urllib.request.Request(APP + "/login", method="GET")
     try:
