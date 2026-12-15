@@ -4564,7 +4564,12 @@ func buildFilter(typ schema.Type,
 				case "similarToText":
 					similarToFunc, qs, err = buildSimilarToTextFilter(typ, fd, val.(map[string]interface{}))
 					if err != nil {
-						glog.Errorf("Error in buildSimilarToTextFilter: %v", err)
+						// Fail closed: without its embedding the search matches nothing. Skipped,
+						// the filter was dropped and every record of the type came back (a
+						// failed embedding model on dev answered a category search with all of
+						// a workspace's categories, 15 Dec 2026).
+						glog.Errorf("Error in buildSimilarToTextFilter (the search matches nothing): %v", err)
+						ands = append(ands, &dql.FilterTree{Func: &dql.Function{Name: "uid", UID: []uint64{0}}})
 						continue
 					}
 				case "similarToId":
