@@ -284,11 +284,10 @@ func TLSBaseConfig() *tls.Config {
 func GenerateServerTLSConfig(config *TLSHelperConfig) (tlsCfg *tls.Config, err error) {
 	if config.CertRequired {
 		tlsCfg = TLSBaseConfig()
-		cert, err := tls.LoadX509KeyPair(config.Cert, config.Key)
-		if err != nil {
+		// read again when a certificate manager renews the files (tls_reload.go)
+		if err := reloadingServerCert(tlsCfg, config.Cert, config.Key); err != nil {
 			return nil, err
 		}
-		tlsCfg.Certificates = []tls.Certificate{cert}
 
 		pool, err := generateCertPool(config.RootCACert, config.UseSystemCACerts)
 		if err != nil {
@@ -324,15 +323,13 @@ func GenerateClientTLSConfig(config *TLSHelperConfig) (tlsCfg *tls.Config, err e
 		// 2. set up the server name for verification
 		tlsCfg.ServerName = config.ServerName
 
-		// 3. optionally load the client cert files
+		// 3. optionally load the client cert files, read again when they are renewed
 		certFile := config.Cert
 		keyFile := config.Key
 		if certFile != "" && keyFile != "" {
-			cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-			if err != nil {
+			if err := reloadingClientCert(&tlsCfg, certFile, keyFile); err != nil {
 				return nil, err
 			}
-			tlsCfg.Certificates = []tls.Certificate{cert}
 		}
 
 		return &tlsCfg, nil
