@@ -13,6 +13,9 @@ substitutions:
   _STAGES: ""
   _ONLY: ""
   _PAUSE: "0"
+  _BATCH: ""
+  _CHECK_BASE: ""
+  _CHECK_ALL: ""
 options:
   pool:
     name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
@@ -30,4 +33,7 @@ steps:
       - _STAGES=$_STAGES
       - _ONLY=$_ONLY
       - _PAUSE=$_PAUSE
+      - _BATCH=$_BATCH
+      - _CHECK_BASE=$_CHECK_BASE
+      - _CHECK_ALL=$_CHECK_ALL
     args: ["-c", "bash migrate_dev/run_photo_base64_drop.sh"]
