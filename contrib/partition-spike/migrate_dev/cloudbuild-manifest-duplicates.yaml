@@ -1,0 +1,25 @@
+# Catalogue manifests held by more than one record, made one (manifest_duplicates.py), from
+# inside an environment's network, as the operator.
+#   gcloud builds submit . --config=migrate_dev/cloudbuild-manifest-duplicates.yaml \
+#     --project=joblideploy --region=australia-southeast1 --substitutions=_MODE=report
+# _MODE: report (reads only), apply, verify (reads only; fails the build if a duplicate is left).
+substitutions:
+  _PROJECT: joblidev
+  _ZONE: australia-southeast1-a
+  _CLUSTER: dev-jbox
+  _MODE: report
+options:
+  pool:
+    name: projects/joblideploy/locations/australia-southeast1/workerPools/cloudbuild-private-worker-pool
+  substitutionOption: ALLOW_LOOSE
+timeout: 1200s
+steps:
+  - id: manifest-duplicates
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    env:
+      - _PROJECT=$_PROJECT
+      - _ZONE=$_ZONE
+      - _CLUSTER=$_CLUSTER
+      - _MODE=$_MODE
+    args: ["-c", "bash migrate_dev/run_manifest_duplicates.sh"]
