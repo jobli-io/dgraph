@@ -22,6 +22,7 @@ migrate_dev/run_photo_base64_drop.sh on a cluster). Prints counts and namespace 
 """
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -29,6 +30,10 @@ from trash_backfill import Alpha  # noqa: E402
 
 PREDICATES = ["Photo.image", "Photo.imageSmall", "GlobalPhoto.image", "GlobalPhoto.imageSmall"]
 BATCH = int(os.environ.get("BATCH", "200"))
+# For the link stages on an alpha people are using: seconds to wait after each batch, and
+# the partitions to do (names, comma-separated; all when empty).
+PAUSE = float(os.environ.get("PAUSE", "0") or 0)
+ONLY = {n.strip() for n in os.environ.get("ONLY", "").split(",") if n.strip()}
 
 
 def counts(a):
@@ -96,6 +101,8 @@ def write_attachment_links(a):
         r = a.c.post("/mutate?commitNow=true", "{ set {\n%s\n} }" % rdf, a.at(), "application/rdf")
         if r.get("errors"):
             raise SystemExit("a write failed (namespace %s): %s" % (a.ns, str(r["errors"])[:300]))
+        if PAUSE:
+            time.sleep(PAUSE)
     left = (a.q("{ p(func: has(<Attachment.fileName>)) @filter(NOT has(<Attachment.link>) AND has(<Identifiable.sId>)) { count(uid) } }")
             .get("p") or [{}])[0].get("count", 0)
     return len(rows) - left, left
@@ -108,6 +115,8 @@ def main():
     if mode == "attachment-links":
         a = Alpha()
         spaces = [("root", 0)] + [(name, ns) for name, ns in a.partitions() if ns != 0]
+        if ONLY:
+            spaces = [(name, ns) for name, ns in spaces if name in ONLY]
         total = left = 0
         for name, ns in spaces:
             a.login(ns)
