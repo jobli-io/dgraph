@@ -1,0 +1,38 @@
+name: jobli-graphql-tests
+
+# Jobli's engine work is in graphql/ (rules, partitions, the Trash, an update's rules asked
+# about each record). Upstream's workflows run only on pull requests to main, on runners
+# this fork does not have, so nothing tested a push to Jobli's branches. This runs the
+# GraphQL layer's unit tests on every push and pull request; a failure fails the check.
+#
+# Skipped: tests that load Jobli's whole schema and need a lambda on localhost:8086, which
+# a runner does not have (they also fail without one on a laptop). They are named, not
+# hidden: one that starts to pass without lambda can come off the list.
+
+on:
+  push:
+    branches:
+      - "ia/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  graphql-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: GraphQL unit tests
+        env:
+          NEEDS_LAMBDA: >-
+            ^(TestCascadeAuthDQL_GetCompanyDebug|TestCascadeAuthDQL_JobAdAggregateCountDebug|TestCascadeAuthDQL_UserQueryDebug|TestForwardStrategyVariableUnification|TestHighSelectivityCascadeAuthForward|TestInterfaceMemberTypesFilterAuthOptimization|TestMultipleUIDInversionCandidates|TestPrintSchemaErrors|TestRecursiveSelectiveFilterPromotion)$
+        run: go test -count=1 -skip "$NEEDS_LAMBDA" ./graphql/resolve/ ./graphql/schema/
