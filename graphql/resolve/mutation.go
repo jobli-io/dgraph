@@ -548,13 +548,16 @@ func (mr *dgraphResolver) rewriteAndExecute(
 			}
 			apiece.SetMatched(uids)
 		}
-		// a trash{X} or restore{X} is asked about each record, not about them merged
+		// The rules of an update are asked about each record, not about them merged
+		// (per_record_rules.go); a trash{X} or restore{X} is held to its verb's rules of
+		// each. @postValidate reads each record's own before by its ID.
 		if rows, ok := mr.mutationRewriter.(interface {
 			SetOldRows([]map[string]interface{})
-		}); ok && flagVerbOf(mutation) != "" {
+		}); ok {
 			each := make([]map[string]interface{}, 0, len(updateMutFilterResults))
 			for _, res := range updateMutFilterResults {
 				each = append(each, res.OldValues)
+				mr.mutationRewriter.SetOldValue(recordBeforeKey(res.Uid), res.OldValues)
 			}
 			rows.SetOldRows(each)
 		}
@@ -1317,12 +1320,9 @@ func authorizeNewNodes(
 //	Nested same-type nodes (any depth): each node gets its own blank-node variable
 //	  (e.g. Comment_1, Comment_2, Comment_3 for a self-referencing type), so before
 //	  is accurate per-node regardless of nesting depth.
-//	Update root nodes (matched by filter): stored under the shared key "xx"
-//	  (UpdateMutationFilterVar) as a MERGED map. If the filter matches N nodes,
-//	  their @oldValue fields are overlaid field-by-field (last-writer-wins). This
-//	  means every root-updated node in `nodes` sees the same merged before map —
-//	  not its individual pre-mutation state. This is the same constraint that
-//	  @validate's `before` variable has for bulk update mutations.
+//	Update root nodes (matched by filter): each under recordBeforeKey(uid), its own
+//	  pre-mutation state, as @validate's `before` is for each record of a bulk update
+//	  (per_record_rules.go). The merged map under "xx" is only a fallback.
 //
 // The expression is evaluated ONCE against the full nodes array.
 func runPostValidate(
@@ -1424,6 +1424,10 @@ func runPostValidate(
 		var rawBefore map[string]interface{}
 		if blankName, ok := uidToBlankName[uid]; ok {
 			rawBefore = oldValueMap[blankName] // nil for new nodes (empty before)
+		}
+		if rawBefore == nil {
+			// a record an update named: its own before
+			rawBefore = oldValueMap[recordBeforeKey(uid)]
 		}
 		if rawBefore == nil {
 			rawBefore = mergedUpdateBefore // nil for add-only mutations
@@ -1811,7 +1815,7 @@ func collectPostValidateUIDs(
 			if uid != "" && !seenUID[uid] {
 				seenUID[uid] = true
 				uids = append(uids, uid)
-				// No individual blank-node name — before falls back to merged "xx" entry.
+				// No blank-node name: before is read by its ID (recordBeforeKey).
 			}
 		}
 	}

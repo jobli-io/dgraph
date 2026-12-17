@@ -1068,11 +1068,42 @@ func (urw *UpdateRewriter) Rewrite(
 		return ret, nil
 	}
 
+	// The rules of an update of several records are asked about each record, with its
+	// own stored values (per_record_rules.go): the update's own set is rewritten for the
+	// first, and each other record's from a copy of the same starting state.
+	var start *rewriteStart
+	var rows []map[string]interface{}
+	if xidMetadata != nil && len(xidMetadata.matched) >= 2 && len(xidMetadata.softVerbRows) == len(xidMetadata.matched) {
+		rows = xidMetadata.softVerbRows
+	}
+	// what refuses many records is told once
+	toldErr := map[string]bool{}
+	tell := func(errs []error) {
+		var gqlErrors x.GqlErrorList
+		for _, err := range errs {
+			for _, e := range schema.AsGQLErrors(err) {
+				if !toldErr[e.Message] {
+					toldErr[e.Message] = true
+					gqlErrors = append(gqlErrors, e)
+				}
+			}
+		}
+		if len(gqlErrors) > 0 {
+			retErrors = schema.AppendGQLErrs(retErrors, schema.GQLWrapf(gqlErrors,
+				"failed to rewrite mutation payload"))
+		}
+	}
+	var others []recordRewrite
+
 	// In case @default directive is present for update mutation,
 	// we'll execute set operation also when delArg is set.
 	if setArg != nil || delArg != nil {
 		if objSet == nil {
 			objSet = make(map[string]interface{})
+		}
+		if rows != nil {
+			xidMetadata.SetOldValue(UpdateMutationFilterVar, rows[0])
+			start = newRewriteStart(varGen, xidMetadata, idExistence, objSet, objDel)
 		}
 		if len(objSet) != 0 || len(objDel) != 0 {
 			fragment, _, errs := rewriteObject(
@@ -1088,16 +1119,18 @@ func (urw *UpdateRewriter) Rewrite(
 				customClaims.AuthVariables,
 				objDel,
 			)
-			if len(errs) > 0 {
-				var gqlErrors x.GqlErrorList
-				for _, err := range errs {
-					gqlErrors = append(gqlErrors, schema.AsGQLErrors(err)...)
-				}
-				retErrors = schema.AppendGQLErrs(retErrors, schema.GQLWrapf(gqlErrors,
-					"failed to rewrite mutation payload"))
-			}
+			tell(errs)
 			if fragment != nil {
 				urw.setFrag = fragment
+			}
+			// each other record, from its own copy of where the first started
+			for i := 1; i < len(rows) && start != nil; i++ {
+				s := start.copy()
+				s.xm.variableOldValueMap[UpdateMutationFilterVar] = rows[i]
+				frag, _, errs := rewriteObject(ctx, mutatedType, nil, srcUID, s.varGen, s.set,
+					s.xm, s.idExistence, UpdateWithSet, customClaims.AuthVariables, s.del)
+				tell(errs)
+				others = append(others, recordRewrite{uid: xidMetadata.matched[i], frag: frag})
 			}
 		}
 	}
@@ -1118,16 +1151,17 @@ func (urw *UpdateRewriter) Rewrite(
 				customClaims.AuthVariables,
 				nil,
 			)
-			if len(errs) > 0 {
-				var gqlErrors x.GqlErrorList
-				for _, err := range errs {
-					gqlErrors = append(gqlErrors, schema.AsGQLErrors(err)...)
-				}
-				retErrors = schema.AppendGQLErrs(retErrors, schema.GQLWrapf(gqlErrors,
-					"failed to rewrite mutation payload"))
-			}
+			tell(errs)
 			if fragment != nil {
 				urw.delFrag = fragment
+			}
+			// what is removed is the same for every record; its rules are asked about each
+			for i := 1; i < len(rows) && start != nil; i++ {
+				s := start.copy()
+				s.xm.variableOldValueMap[UpdateMutationFilterVar] = rows[i]
+				_, _, errs := rewriteObject(ctx, mutatedType, nil, srcUID, s.varGen, s.del,
+					s.xm, s.idExistence, UpdateWithRemove, customClaims.AuthVariables, nil)
+				tell(errs)
 			}
 		}
 	}
@@ -1160,6 +1194,23 @@ func (urw *UpdateRewriter) Rewrite(
 		}
 		if hasRealUpdate {
 			urw.setFrag.conditions = append(urw.setFrag.conditions, updateMutationCondition)
+			// what the records came to differently is written for each of them
+			var perQueries []*dql.GraphQuery
+			var perMutations []*dgoapi.Mutation
+			if len(others) > 0 {
+				rewrites := append([]recordRewrite{{uid: xidMetadata.matched[0], frag: urw.setFrag}}, others...)
+				for _, o := range others {
+					if o.frag != nil {
+						o.frag.conditions = append(o.frag.conditions, updateMutationCondition)
+					}
+				}
+				var errSplit error
+				perQueries, perMutations, errSplit = splitPerRecord(mutatedType, rewrites,
+					fmt.Sprintf("@if(%s)", strings.Join(urw.setFrag.conditions, " AND ")))
+				if errSplit != nil {
+					tell([]error{errSplit})
+				}
+			}
 			// a new record that is of one record only is written once for each record
 			// the update names, not once for them all (owned_per_record.go)
 			apieceQueries, apiece, errApiece := ownedPerRecord(mutatedType, urw.setFrag, xidMetadata.matched,
@@ -1184,6 +1235,8 @@ func (urw *UpdateRewriter) Rewrite(
 			queries = append(queries, urw.setFrag.queries...)
 			mutations = append(mutations, apiece...)
 			queries = append(queries, apieceQueries...)
+			mutations = append(mutations, perMutations...)
+			queries = append(queries, perQueries...)
 		}
 	}
 
